@@ -1,0 +1,9 @@
+{
+  "name": "omp-artifacts-extension",
+  "version": "0.1.0",
+  "description": "Local-first versioned artifact publishing and viewing for omp",
+  "type": "module",
+  "omp": {
+    "extensions": ["./src/index.ts"]
+  }
+}
