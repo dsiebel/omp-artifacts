@@ -1,0 +1,281 @@
+package server_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	relayserver "omp-artifacts-extension/relay/internal/server"
+)
+
+func TestHealthShareAndArtifactEndpoints(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{EnableArtifacts: true, ShareMaxBytes: 32, ArtifactMaxBytes: 64})
+
+	response, err := http.Get(s.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var health map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || health["service"] != "omp-relay" {
+		t.Fatalf("healthz status=%d body=%v", response.StatusCode, health)
+	}
+	invalidRole, err := http.Get(s.URL + "/r/relay_room_12345?role=unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = invalidRole.Body.Close()
+	if invalidRole.StatusCode != http.StatusBadRequest {
+		t.Fatalf("collab endpoint role validation status=%d, want 400", invalidRole.StatusCode)
+	}
+
+	sealedShare := bytes.Repeat([]byte{0x41}, 28)
+	shareResponse := postBlob(t, s.URL+"/s", sealedShare, nil)
+	if shareResponse.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(shareResponse.Body)
+		t.Fatalf("share upload status=%d body=%s", shareResponse.StatusCode, body)
+	}
+	var shareResult struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(shareResponse.Body).Decode(&shareResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = shareResponse.Body.Close()
+	if len(shareResult.ID) < 10 {
+		t.Fatalf("invalid share id %q", shareResult.ID)
+	}
+	rawShare, status := getBytes(t, s.URL+"/s/"+shareResult.ID+"/raw")
+	if status != http.StatusOK || !bytes.Equal(rawShare, sealedShare) {
+		t.Fatalf("share raw status=%d body=%x", status, rawShare)
+	}
+	sharePage, status := getBytes(t, s.URL+"/s/"+shareResult.ID)
+	if status != http.StatusOK || !bytes.Contains(sharePage, []byte("DecompressionStream")) || !bytes.Contains(sharePage, []byte("/raw")) {
+		t.Fatalf("share viewer did not include client-side decryption app (status %d)", status)
+	}
+	tooLargeShare := postBlob(t, s.URL+"/s", bytes.Repeat([]byte{1}, 33), nil)
+	if tooLargeShare.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized share status=%d, want 413", tooLargeShare.StatusCode)
+	}
+	_ = tooLargeShare.Body.Close()
+
+	artifactV1 := bytes.Repeat([]byte{0x11}, 28)
+	artifactHeaders := map[string]string{"X-Artifact-Title": "Relay report", "X-Artifact-Kind": "md"}
+	artifactResponse := postBlob(t, s.URL+"/a", artifactV1, artifactHeaders)
+	if artifactResponse.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(artifactResponse.Body)
+		t.Fatalf("artifact upload status=%d body=%s", artifactResponse.StatusCode, body)
+	}
+	var artifactResult struct {
+		ID         string `json:"id"`
+		Version    int    `json:"version"`
+		WriteToken string `json:"writeToken"`
+	}
+	if err := json.NewDecoder(artifactResponse.Body).Decode(&artifactResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = artifactResponse.Body.Close()
+	if artifactResult.ID == "" || artifactResult.Version != 1 || artifactResult.WriteToken == "" {
+		t.Fatalf("artifact create result = %+v", artifactResult)
+	}
+
+	metaBytes, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/meta")
+	var manifest struct {
+		Title    string `json:"title"`
+		Kind     string `json:"kind"`
+		Versions []struct {
+			Version int `json:"version"`
+			Bytes   int `json:"bytes"`
+		} `json:"versions"`
+	}
+	if err := json.Unmarshal(metaBytes, &manifest); err != nil || status != http.StatusOK {
+		t.Fatalf("artifact metadata status=%d err=%v body=%s", status, err, metaBytes)
+	}
+	if manifest.Title != "Relay report" || manifest.Kind != "md" || len(manifest.Versions) != 1 || manifest.Versions[0].Version != 1 {
+		t.Fatalf("artifact metadata = %+v", manifest)
+	}
+	artifactPage, status := getBytes(t, s.URL+"/a/"+artifactResult.ID)
+	if status != http.StatusOK || !bytes.Contains(artifactPage, []byte("AES-GCM")) {
+		t.Fatalf("artifact viewer missing decrypt client, status=%d", status)
+	}
+
+	badToken := putBlob(t, s.URL+"/a/"+artifactResult.ID, bytes.Repeat([]byte{0}, 65), map[string]string{
+		"X-Artifact-Title": "unauthorized", "X-Artifact-Kind": "md", "X-Artifact-Write-Token": "AAAAAAAAAAAAAAAAAAAAAA",
+	})
+	if badToken.StatusCode != http.StatusForbidden {
+		t.Fatalf("invalid artifact update token status=%d, want 403", badToken.StatusCode)
+	}
+	_ = badToken.Body.Close()
+
+	artifactV2 := bytes.Repeat([]byte{0x22}, 29)
+	updateHeaders := map[string]string{
+		"X-Artifact-Title": "Relay report v2", "X-Artifact-Kind": "html",
+		"X-Artifact-Write-Token": artifactResult.WriteToken,
+	}
+	put := putBlob(t, s.URL+"/a/"+artifactResult.ID, artifactV2, updateHeaders)
+	if put.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(put.Body)
+		t.Fatalf("artifact version upload status=%d body=%s", put.StatusCode, body)
+	}
+	var versionResult struct {
+		Version int `json:"version"`
+	}
+	if err := json.NewDecoder(put.Body).Decode(&versionResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = put.Body.Close()
+	if versionResult.Version != 2 {
+		t.Fatalf("new artifact version=%d, want 2", versionResult.Version)
+	}
+	secondRaw, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/v/2/raw")
+	if status != http.StatusOK || !bytes.Equal(secondRaw, artifactV2) {
+		t.Fatalf("artifact v2 raw status=%d bytes=%x", status, secondRaw)
+	}
+	missingVersion, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/v/3/raw")
+	if status != http.StatusNotFound {
+		t.Fatalf("unpublished version raw status=%d body=%s", status, missingVersion)
+	}
+	tooLargeArtifact := postBlob(t, s.URL+"/a", bytes.Repeat([]byte{1}, 65), artifactHeaders)
+	if tooLargeArtifact.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized artifact status=%d, want 413", tooLargeArtifact.StatusCode)
+	}
+	_ = tooLargeArtifact.Body.Close()
+	invalidKind := postBlob(t, s.URL+"/a", artifactV1, map[string]string{"X-Artifact-Title": "bad", "X-Artifact-Kind": "exe"})
+	if invalidKind.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid artifact kind status=%d, want 400", invalidKind.StatusCode)
+	}
+	_ = invalidKind.Body.Close()
+}
+
+func TestArtifactEndpointCanBeDisabledWithoutDisablingCoreShare(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{EnableArtifacts: false})
+	artifactResponse := postBlob(t, s.URL+"/a", bytes.Repeat([]byte{1}, 28), map[string]string{"X-Artifact-Title": "x", "X-Artifact-Kind": "md"})
+	if artifactResponse.StatusCode != http.StatusNotFound {
+		t.Fatalf("disabled artifact endpoint status=%d, want 404", artifactResponse.StatusCode)
+	}
+	_ = artifactResponse.Body.Close()
+	shareResponse := postBlob(t, s.URL+"/s", bytes.Repeat([]byte{1}, 28), nil)
+	if shareResponse.StatusCode != http.StatusCreated {
+		t.Fatalf("share endpoint should stay enabled, status=%d", shareResponse.StatusCode)
+	}
+	_ = shareResponse.Body.Close()
+}
+
+func TestConfiguredCollabWebRootServed(t *testing.T) {
+	webRoot := filepath.Join(t.TempDir(), "dist")
+	if err := os.MkdirAll(webRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webRoot, "index.html"), []byte("collab-web-build"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServer(t, relayserver.Config{WebRoot: webRoot})
+	body, status := getBytes(t, s.URL+"/")
+	if status != http.StatusOK || string(body) != "collab-web-build" {
+		t.Fatalf("static web root status=%d body=%q", status, body)
+	}
+}
+
+func TestDefaultLandingAndCollabRoute(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{EnableArtifacts: true})
+	landing, status := getBytes(t, s.URL+"/")
+	if status != http.StatusOK || !bytes.Contains(landing, []byte("--web-root")) {
+		t.Fatalf("default root landing status=%d", status)
+	}
+	response, err := http.Get(s.URL + "/r/relay_room_12345?role=invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid collab role status=%d, want 400", response.StatusCode)
+	}
+}
+
+func TestUnsafeRelayConfigurationRejected(t *testing.T) {
+	_, err := relayserver.New(relayserver.Config{
+		DataDir:        t.TempDir(),
+		AllowedOrigins: []string{"*"},
+	})
+	if err == nil {
+		t.Fatal("wildcard WebSocket origin accepted")
+	}
+	_, err = relayserver.New(relayserver.Config{DataDir: t.TempDir(), MaxRooms: -1})
+	if err == nil {
+		t.Fatal("negative room limit accepted")
+	}
+}
+
+func newTestServer(t *testing.T, config relayserver.Config) *httptest.Server {
+	t.Helper()
+	config.DataDir = t.TempDir()
+	if config.ShareMaxBytes == 0 {
+		config.ShareMaxBytes = 1 << 20
+	}
+	if config.ArtifactMaxBytes == 0 {
+		config.ArtifactMaxBytes = 1 << 20
+	}
+	if config.StorageMaxBytes == 0 {
+		config.StorageMaxBytes = 8 << 20
+	}
+	if config.StorageMaxItems == 0 {
+		config.StorageMaxItems = 100
+	}
+	service, err := relayserver.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(service.Handler())
+	t.Cleanup(func() {
+		service.Shutdown()
+		server.Close()
+	})
+	return server
+}
+
+func postBlob(t *testing.T, url string, data []byte, headers map[string]string) *http.Response {
+	return sendBlob(t, http.MethodPost, url, data, headers)
+}
+
+func putBlob(t *testing.T, url string, data []byte, headers map[string]string) *http.Response {
+	return sendBlob(t, http.MethodPut, url, data, headers)
+}
+
+func sendBlob(t *testing.T, method, url string, data []byte, headers map[string]string) *http.Response {
+	t.Helper()
+	request, err := http.NewRequest(method, url, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "application/octet-stream")
+	for key, value := range headers {
+		request.Header.Set(key, value)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func getBytes(t *testing.T, url string) ([]byte, int) {
+	t.Helper()
+	response, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body, response.StatusCode
+}

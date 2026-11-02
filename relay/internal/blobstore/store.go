@@ -1,0 +1,418 @@
+package blobstore
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	ErrNotFound     = errors.New("blob not found")
+	ErrQuota        = errors.New("relay storage quota exceeded")
+	ErrInvalid      = errors.New("invalid blob id")
+	ErrCollision    = errors.New("storage id collision")
+	ErrUnauthorized = errors.New("invalid artifact write token")
+	idPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]{10,64}$`)
+)
+
+type ArtifactVersion struct {
+	Version   int       `json:"version"`
+	Title     string    `json:"title"`
+	Kind      string    `json:"kind"`
+	Bytes     int64     `json:"bytes"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+type ArtifactManifest struct {
+	Schema    int               `json:"schema"`
+	ID        string            `json:"id"`
+	Title     string            `json:"title"`
+	Kind      string            `json:"kind"`
+	CreatedAt time.Time         `json:"createdAt"`
+	UpdatedAt time.Time         `json:"updatedAt"`
+	Versions  []ArtifactVersion `json:"versions"`
+}
+
+type Store struct {
+	root        string
+	maxBytes    int64
+	maxObjects  int64
+	usedBytes   int64
+	objectCount int64
+	mu          sync.Mutex
+}
+
+func New(root string, maxBytes, maxObjects int64) (*Store, error) {
+	if maxBytes <= 0 || maxObjects <= 0 {
+		return nil, errors.New("storage limits must be positive")
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve storage root: %w", err)
+	}
+	if err := ensurePrivateDirectory(root); err != nil {
+		return nil, fmt.Errorf("secure storage root: %w", err)
+	}
+	for _, ns := range []string{"share", "artifacts"} {
+		if err := ensurePrivateDirectory(filepath.Join(root, ns)); err != nil {
+			return nil, fmt.Errorf("secure %s store: %w", ns, err)
+		}
+	}
+	store := &Store{root: root, maxBytes: maxBytes, maxObjects: maxObjects}
+	if err := store.recount(); err != nil {
+		return nil, err
+	}
+	if store.usedBytes > maxBytes || store.objectCount > maxObjects {
+		return nil, errors.New("existing relay blobs exceed configured storage limits")
+	}
+	return store, nil
+}
+
+func ensurePrivateDirectory(path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("storage path must be a real directory, not a file or symlink")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return errors.New("storage directory permissions must be owner-only (0700)")
+	}
+	return nil
+}
+
+func (s *Store) Root() string { return s.root }
+
+func (s *Store) PutShare(data []byte) (string, error) {
+	for range 3 {
+		id, err := newID()
+		if err != nil {
+			return "", err
+		}
+		if err := s.putBlob("share", id, data); err == nil {
+			return id, nil
+		} else if !errors.Is(err, ErrCollision) {
+			return "", err
+		}
+	}
+	return "", errors.New("could not allocate unique share id")
+}
+
+func (s *Store) OpenShare(id string) (*os.File, fs.FileInfo, error) {
+	if !validID(id) {
+		return nil, nil, ErrInvalid
+	}
+	return s.openBlob("share", id)
+}
+
+func (s *Store) CreateArtifact(title, kind string, data, writeToken []byte) (ArtifactManifest, error) {
+	id, err := newID()
+	if err != nil {
+		return ArtifactManifest{}, err
+	}
+	return s.writeArtifactVersion(id, title, kind, data, writeToken, true)
+}
+
+func (s *Store) VerifyArtifactWriteToken(id string, writeToken []byte) error {
+	if !validID(id) {
+		return ErrInvalid
+	}
+	if _, err := s.GetArtifact(id); err != nil {
+		return err
+	}
+	return s.verifyArtifactWriteToken(id, writeToken)
+}
+
+func (s *Store) verifyArtifactWriteToken(id string, writeToken []byte) error {
+	if len(writeToken) != 16 {
+		return ErrUnauthorized
+	}
+	storedHash, err := os.ReadFile(filepath.Join(s.root, "artifacts", id, "write-token.sha256"))
+	if err != nil || len(storedHash) != sha256.Size {
+		return ErrUnauthorized
+	}
+	providedHash := sha256.Sum256(writeToken)
+	if subtle.ConstantTimeCompare(storedHash, providedHash[:]) != 1 {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func (s *Store) AddArtifactVersion(id, title, kind string, data, writeToken []byte) (ArtifactManifest, error) {
+	if !validID(id) {
+		return ArtifactManifest{}, ErrInvalid
+	}
+	return s.writeArtifactVersion(id, title, kind, data, writeToken, false)
+}
+
+func (s *Store) writeArtifactVersion(id, title, kind string, data, writeToken []byte, create bool) (ArtifactManifest, error) {
+	if len(writeToken) != 16 {
+		return ArtifactManifest{}, ErrUnauthorized
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCapacity(int64(len(data))); err != nil {
+		return ArtifactManifest{}, err
+	}
+	dir := filepath.Join(s.root, "artifacts", id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ArtifactManifest{}, fmt.Errorf("create artifact directory: %w", err)
+	}
+	manifestPath := filepath.Join(dir, "manifest.json")
+	tokenPath := filepath.Join(dir, "write-token.sha256")
+	var manifest ArtifactManifest
+	if create {
+		if _, err := os.Stat(manifestPath); err == nil {
+			return ArtifactManifest{}, ErrCollision
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return ArtifactManifest{}, fmt.Errorf("check artifact id: %w", err)
+		}
+		if _, err := os.Lstat(tokenPath); err == nil {
+			return ArtifactManifest{}, ErrCollision
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return ArtifactManifest{}, fmt.Errorf("check artifact write-token path: %w", err)
+		}
+		now := time.Now().UTC()
+		manifest = ArtifactManifest{Schema: 1, ID: id, Title: title, Kind: kind, CreatedAt: now, UpdatedAt: now}
+	} else {
+		file, err := os.ReadFile(manifestPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return ArtifactManifest{}, ErrNotFound
+			}
+			return ArtifactManifest{}, fmt.Errorf("read artifact manifest: %w", err)
+		}
+		if err := json.Unmarshal(file, &manifest); err != nil || manifest.Schema != 1 || manifest.ID != id {
+			return ArtifactManifest{}, errors.New("artifact manifest is corrupt")
+		}
+		if err := s.verifyArtifactWriteToken(id, writeToken); err != nil {
+			return ArtifactManifest{}, err
+		}
+	}
+
+	version := len(manifest.Versions) + 1
+	blobName := fmt.Sprintf("v%d.blob", version)
+	blobPath := filepath.Join(dir, blobName)
+	if _, err := os.Lstat(blobPath); err == nil {
+		return ArtifactManifest{}, ErrCollision
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ArtifactManifest{}, fmt.Errorf("check artifact version path: %w", err)
+	}
+	if create {
+		tokenHash := sha256.Sum256(writeToken)
+		if err := writeAtomic(tokenPath, tokenHash[:]); err != nil {
+			return ArtifactManifest{}, fmt.Errorf("write artifact token hash: %w", err)
+		}
+	}
+	if err := writeAtomic(blobPath, data); err != nil {
+		if create {
+			_ = os.Remove(tokenPath)
+		}
+		return ArtifactManifest{}, fmt.Errorf("write artifact version: %w", err)
+	}
+	now := time.Now().UTC()
+	entry := ArtifactVersion{Version: version, Title: title, Kind: kind, Bytes: int64(len(data)), CreatedAt: now}
+	manifest.Versions = append(manifest.Versions, entry)
+	manifest.Title, manifest.Kind, manifest.UpdatedAt = title, kind, now
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err == nil {
+		encoded = append(encoded, '\n')
+		err = writeAtomic(manifestPath, encoded)
+	}
+	if err != nil {
+		_ = os.Remove(blobPath)
+		if create {
+			_ = os.Remove(tokenPath)
+		}
+		return ArtifactManifest{}, fmt.Errorf("publish artifact manifest: %w", err)
+	}
+	s.usedBytes += int64(len(data))
+	s.objectCount++
+	return manifest, nil
+}
+
+func (s *Store) GetArtifact(id string) (ArtifactManifest, error) {
+	if !validID(id) {
+		return ArtifactManifest{}, ErrInvalid
+	}
+	path := filepath.Join(s.root, "artifacts", id, "manifest.json")
+	encoded, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ArtifactManifest{}, ErrNotFound
+		}
+		return ArtifactManifest{}, fmt.Errorf("read artifact manifest: %w", err)
+	}
+	var manifest ArtifactManifest
+	if err := json.Unmarshal(encoded, &manifest); err != nil || manifest.Schema != 1 || manifest.ID != id || len(manifest.Versions) == 0 {
+		return ArtifactManifest{}, errors.New("artifact manifest is corrupt")
+	}
+	return manifest, nil
+}
+
+func (s *Store) OpenArtifactVersion(id string, version int) (*os.File, fs.FileInfo, error) {
+	if !validID(id) || version < 1 {
+		return nil, nil, ErrInvalid
+	}
+	manifest, err := s.GetArtifact(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	found := false
+	for _, entry := range manifest.Versions {
+		if entry.Version == version {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, nil, ErrNotFound
+	}
+	return s.openBlob(filepath.Join("artifacts", id), fmt.Sprintf("v%d", version))
+}
+
+func (s *Store) openBlob(namespace, key string) (*os.File, fs.FileInfo, error) {
+	path := filepath.Join(s.root, namespace, key+".blob")
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, ErrNotFound
+		}
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return file, info, nil
+}
+
+func (s *Store) putBlob(namespace, key string, data []byte) error {
+	if !validNamespace(namespace) || !validID(key) {
+		return ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkCapacity(int64(len(data))); err != nil {
+		return err
+	}
+	path := filepath.Join(s.root, namespace, key+".blob")
+	if _, err := os.Lstat(path); err == nil {
+		return ErrCollision
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := writeAtomic(path, data); err != nil {
+		return err
+	}
+	s.usedBytes += int64(len(data))
+	s.objectCount++
+	return nil
+}
+
+func (s *Store) checkCapacity(add int64) error {
+	if add < 0 || s.usedBytes > s.maxBytes-add || s.objectCount >= s.maxObjects {
+		return ErrQuota
+	}
+	return nil
+}
+
+func (s *Store) recount() error {
+	return filepath.WalkDir(s.root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".blob") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular stored blob %q", path)
+		}
+		// Exclude temporary files: only committed .blob names count.
+		s.usedBytes += info.Size()
+		s.objectCount++
+		return nil
+	})
+}
+
+func writeAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		_ = tmp.Close()
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func validID(id string) bool { return idPattern.MatchString(id) }
+
+func validNamespace(namespace string) bool { return namespace == "share" }
+
+func newID() (string, error) {
+	for {
+		var raw [18]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", fmt.Errorf("generate random id: %w", err)
+		}
+		id := base64.RawURLEncoding.EncodeToString(raw[:])
+		if !isHexID(id) {
+			return id, nil
+		}
+	}
+}
+
+func isHexID(id string) bool {
+	for _, ch := range id {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}

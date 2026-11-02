@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>omp artifact</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#17191d;--muted:#68707d;--line:#d9dee7;--panel:#f5f7fa;--accent:#0969da}
+@media(prefers-color-scheme:dark){:root{--bg:#101318;--fg:#e6e8eb;--muted:#969eaa;--line:#303640;--panel:#171b22;--accent:#70aaff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:900px;margin:0 auto;padding:28px 18px 64px}h1{font-size:1.8rem;overflow-wrap:anywhere;border-bottom:1px solid var(--line);padding-bottom:.5rem}.meta,#status{color:var(--muted);font-size:.9rem}.pill{border:1px solid var(--line);border-radius:999px;padding:2px 9px;font: .78rem ui-monospace,monospace}#status{padding:12px;border:1px solid var(--line);border-radius:8px}.error{color:#d1242f;border-color:#d1242f}pre{white-space:pre-wrap;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;overflow-wrap:anywhere}code{font-family:ui-monospace,monospace}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid var(--line);padding:.4rem .65rem;text-align:left}th{background:var(--panel)}blockquote{border-left:3px solid var(--line);margin:1rem 0;padding:.2rem 1rem;color:var(--muted)}img{max-width:100%;height:auto}iframe{width:100%;height:75vh;border:1px solid var(--line);border-radius:8px;background:white}.versions a{margin-right:.6rem;color:var(--accent)}
+</style>
+</head>
+<body><main><h1 id="title">Encrypted artifact</h1><p class="meta"><span id="kind" class="pill"></span> <span id="version"></span> <span id="bytes"></span></p><nav id="versions" class="versions"></nav><p id="status" role="status">Decrypting artifact in this browser…</p><section id="content"></section><p class="meta">Artifact data is encrypted before upload. The relay stores ciphertext only; the key stays in this URL fragment.</p></main>
+<script>
+(() => {
+  const status = document.getElementById("status");
+  const content = document.getElementById("content");
+  const base64url = value => {
+    if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Artifact key is not valid base64url.");
+    const b64 = value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - value.length % 4) % 4);
+    const bin = atob(b64);
+    return Uint8Array.from(bin, ch => ch.charCodeAt(0));
+  };
+  const el = (tag, text) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; return node; };
+  function inline(parent, text) {
+    const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|\[[^\]]+\]\((?:https?:\/\/|\/|\.\/)[^)]+\))/g;
+    let from = 0, match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > from) parent.appendChild(document.createTextNode(text.slice(from, match.index)));
+      const token = match[0];
+      let node;
+      if (token.startsWith("**")) { node = el("strong", token.slice(2, -2)); }
+      else if (token.startsWith("`")) { node = el("code", token.slice(1, -1)); }
+      else if (token.startsWith("*")) { node = el("em", token.slice(1, -1)); }
+      else {
+        const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
+        node = el("a", link[1]); node.href = link[2]; node.rel = "noopener noreferrer";
+      }
+      parent.appendChild(node); from = pattern.lastIndex;
+    }
+    if (from < text.length) parent.appendChild(document.createTextNode(text.slice(from)));
+  }
+  function renderMarkdown(text) {
+    const lines = text.replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      const fence = /^```/.test(line);
+      if (fence) {
+        const pre = el("pre"), code = el("code"); i++;
+        const parts = [];
+        while (i < lines.length && !/^```/.test(lines[i])) parts.push(lines[i++]);
+        i++; code.textContent = parts.join("\n"); pre.appendChild(code); content.appendChild(pre); continue;
+      }
+      const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+      if (heading) { const node = el("h" + heading[1].length); inline(node, heading[2]); content.appendChild(node); i++; continue; }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const list = el("ul");
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) { const li=el("li"); inline(li,lines[i++].replace(/^\s*[-*+]\s+/,"")); list.appendChild(li); }
+        content.appendChild(list); continue;
+      }
+      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+        const cells = row => row.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(x=>x.trim());
+        const table=el("table"), thead=el("thead"), tr=el("tr");
+        for (const cell of cells(line)) { const th=el("th"); inline(th,cell); tr.appendChild(th); }
+        thead.appendChild(tr); table.appendChild(thead); i += 2;
+        const tbody=el("tbody");
+        while (i < lines.length && lines[i].includes("|")) { const rowEl=el("tr"); for(const cell of cells(lines[i++])) { const td=el("td"); inline(td,cell); rowEl.appendChild(td); } tbody.appendChild(rowEl); }
+        table.appendChild(tbody); content.appendChild(table); continue;
+      }
+      if (/^>\s?/.test(line)) { const quote=el("blockquote"); const p=el("p"); inline(p,line.replace(/^>\s?/,"")); quote.appendChild(p); content.appendChild(quote); i++; continue; }
+      const paragraph=[];
+      while(i<lines.length && lines[i].trim() && !/^(#{1,6}\s|```|\s*[-*+]\s|>\s?)/.test(lines[i])) paragraph.push(lines[i++]);
+      const p=el("p"); inline(p,paragraph.join(" ")); content.appendChild(p);
+    }
+  }
+  function renderCsv(text) {
+    const rows = text.replace(/\r\n/g,"\n").split("\n").filter(Boolean).slice(0,2000).map(line => line.split(","));
+    if (!rows.length) return;
+    const table=el("table"), thead=el("thead"), tr=el("tr");
+    for(const cell of rows[0]) tr.appendChild(el("th",cell));
+    thead.appendChild(tr); table.appendChild(thead);
+    const tbody=el("tbody");
+    for(const row of rows.slice(1)) { const tr=el("tr"); for(const cell of row.slice(0,200)) tr.appendChild(el("td",cell)); tbody.appendChild(tr); }
+    table.appendChild(tbody); content.appendChild(table);
+  }
+  async function load() {
+    const route = /^\/a\/([A-Za-z0-9_-]{10,64})(?:\/v\/(\d+))?\/?$/.exec(location.pathname);
+    if (!route) throw new Error("Expected an /a/<id> artifact URL.");
+    const id = route[1], requested = route[2] ? Number(route[2]) : null;
+    const keyBytes = base64url(location.hash.slice(1));
+	if (keyBytes.byteLength !== 32 && keyBytes.byteLength !== 48) throw new Error("Artifact key must decode to 32 (view) or 48 (full) bytes.");
+	const encryptionKey = keyBytes.subarray(0, 32);
+    const metaResponse = await fetch("/a/" + id + "/meta", { cache: "no-store" });
+    if (!metaResponse.ok) throw new Error("Artifact metadata fetch failed: HTTP " + metaResponse.status);
+    const manifest = await metaResponse.json();
+    const versions = manifest.versions || [];
+    const version = requested || manifest.versions[manifest.versions.length - 1].version;
+    const entry = versions.find(v => v.version === version);
+    if (!entry) throw new Error("Artifact version does not exist.");
+    document.title = entry.title + " — omp artifact";
+    document.getElementById("title").textContent = entry.title;
+    document.getElementById("kind").textContent = entry.kind;
+    document.getElementById("version").textContent = "v" + entry.version;
+    document.getElementById("bytes").textContent = entry.bytes + " bytes";
+    const nav = document.getElementById("versions");
+    for (const v of versions) {
+      const a=el("a","v"+v.version); a.href="/a/"+id+(v.version===versions[versions.length-1].version?"":"/v/"+v.version)+location.hash; nav.appendChild(a);
+    }
+    const rawPath = "/a/"+id+(requested?"/v/"+version:"")+"/raw";
+    const response = await fetch(rawPath,{cache:"no-store"});
+    if (!response.ok) throw new Error("Artifact fetch failed: HTTP "+response.status);
+    const sealed = new Uint8Array(await response.arrayBuffer());
+    if (sealed.byteLength <= 12) throw new Error("Encrypted artifact is truncated.");
+		const key=await crypto.subtle.importKey("raw",encryptionKey,"AES-GCM",false,["decrypt"]);
+    let plain;
+    try { plain=await crypto.subtle.decrypt({name:"AES-GCM",iv:sealed.subarray(0,12)},key,sealed.subarray(12)); }
+    catch { throw new Error("Decryption failed: wrong or corrupted artifact key."); }
+    const bytes=new Uint8Array(plain), decoder=new TextDecoder();
+    switch(entry.kind) {
+      case "md": renderMarkdown(decoder.decode(bytes)); break;
+      case "csv": renderCsv(decoder.decode(bytes)); break;
+      case "json": { const pre=el("pre"),code=el("code"); try { code.textContent=JSON.stringify(JSON.parse(decoder.decode(bytes)),null,2); } catch { code.textContent=decoder.decode(bytes); } pre.appendChild(code); content.appendChild(pre); break; }
+      case "html": { const frame=el("iframe"); frame.setAttribute("sandbox","allow-scripts"); frame.title=entry.title; frame.srcdoc=decoder.decode(bytes); content.appendChild(frame); break; }
+      case "svg": case "png": case "jpeg": case "gif": case "webp": {
+        const mime={svg:"image/svg+xml",png:"image/png",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp"}[entry.kind];
+        const image=el("img"); image.alt=entry.title; image.src=URL.createObjectURL(new Blob([bytes],{type:mime})); content.appendChild(image); break;
+      }
+      default: { const pre=el("pre"); pre.textContent=decoder.decode(bytes); content.appendChild(pre); }
+    }
+    status.textContent="Decrypted locally. The relay stores ciphertext only; the key stays in this URL fragment.";
+  }
+  load().catch(error => { status.classList.add("error"); status.textContent=error instanceof Error?error.message:String(error); });
+})();
+</script></body></html>

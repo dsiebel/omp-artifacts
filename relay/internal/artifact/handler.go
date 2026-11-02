@@ -1,0 +1,249 @@
+package artifact
+
+import (
+	"crypto/rand"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"omp-artifacts-extension/relay/internal/blobstore"
+	"omp-artifacts-extension/relay/internal/httpbody"
+)
+
+//go:embed web/viewer.html
+var pages embed.FS
+
+var allowedKinds = map[string]struct{}{
+	"md": {}, "html": {}, "svg": {}, "csv": {}, "txt": {}, "json": {},
+	"png": {}, "jpeg": {}, "gif": {}, "webp": {},
+}
+var artifactTitleControl = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+
+type Handler struct {
+	store    *blobstore.Store
+	maxBytes int64
+}
+
+func NewHandler(store *blobstore.Store, maxBytes int64) *Handler {
+	return &Handler{store: store, maxBytes: maxBytes}
+}
+
+func (h *Handler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST /a", h.create)
+	mux.HandleFunc("PUT /a/{id}", h.addVersion)
+	mux.HandleFunc("GET /a/{id}/meta", h.metadata)
+	mux.HandleFunc("GET /a/{id}/raw", h.rawLatest)
+	mux.HandleFunc("GET /a/{id}/v/{version}/raw", h.rawVersion)
+	mux.HandleFunc("GET /a/{id}/v/{version}", h.view)
+	mux.HandleFunc("GET /a/{id}", h.view)
+}
+
+func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
+	title, kind, err := artifactHeaders(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, ok := h.readSealedBody(w, r)
+	if !ok {
+		return
+	}
+	writeToken := make([]byte, 16)
+	if _, err := rand.Read(writeToken); err != nil {
+		http.Error(w, "could not create artifact write token", http.StatusInternalServerError)
+		return
+	}
+	manifest, err := h.store.CreateArtifact(title, kind, data, writeToken)
+	if err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": manifest.ID, "version": 1, "url": "/a/" + manifest.ID,
+		"writeToken": base64.RawURLEncoding.EncodeToString(writeToken),
+	})
+}
+
+func (h *Handler) addVersion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(id) {
+		http.NotFound(w, r)
+		return
+	}
+	title, kind, err := artifactHeaders(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeToken, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Artifact-Write-Token"))
+	if err != nil || len(writeToken) != 16 {
+		http.Error(w, "a valid X-Artifact-Write-Token is required", http.StatusForbidden)
+		return
+	}
+	if err := h.store.VerifyArtifactWriteToken(id, writeToken); err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	data, ok := h.readSealedBody(w, r)
+	if !ok {
+		return
+	}
+	manifest, err := h.store.AddArtifactVersion(id, title, kind, data, writeToken)
+	if err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	version := manifest.Versions[len(manifest.Versions)-1].Version
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": manifest.ID, "version": version, "url": "/a/" + manifest.ID,
+	})
+}
+
+func (h *Handler) readSealedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/octet-stream" {
+		http.Error(w, "Content-Type must be application/octet-stream", http.StatusUnsupportedMediaType)
+		return nil, false
+	}
+	data, err := httpbody.ReadLimited(w, r, h.maxBytes)
+	if err != nil {
+		switch httpbody.ErrorStatus(err) {
+		case http.StatusRequestEntityTooLarge:
+			http.Error(w, "encrypted artifact exceeds upload limit", http.StatusRequestEntityTooLarge)
+		case http.StatusRequestTimeout:
+			http.Error(w, "artifact upload timed out", http.StatusRequestTimeout)
+		default:
+			http.Error(w, "could not read upload", http.StatusBadRequest)
+		}
+		return nil, false
+	}
+	if len(data) < 28 {
+		http.Error(w, "encrypted artifact is truncated", http.StatusBadRequest)
+		return nil, false
+	}
+	return data, true
+}
+
+func artifactHeaders(r *http.Request) (string, string, error) {
+	title := strings.TrimSpace(artifactTitleControl.ReplaceAllString(r.Header.Get("X-Artifact-Title"), ""))
+	if title == "" || !utf8.ValidString(title) || len([]rune(title)) > 200 {
+		return "", "", errors.New("X-Artifact-Title must contain 1 to 200 printable characters")
+	}
+	kind := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Artifact-Kind")))
+	if _, ok := allowedKinds[kind]; !ok {
+		return "", "", errors.New("X-Artifact-Kind must be one of md, html, svg, csv, txt, json, png, jpeg, gif, webp")
+	}
+	return title, kind, nil
+}
+
+func (h *Handler) metadata(w http.ResponseWriter, r *http.Request) {
+	manifest, err := h.store.GetArtifact(r.PathValue("id"))
+	if err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, manifest)
+}
+
+func (h *Handler) rawLatest(w http.ResponseWriter, r *http.Request) {
+	manifest, err := h.store.GetArtifact(r.PathValue("id"))
+	if err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	h.rawVersionNumber(w, r, manifest.ID, manifest.Versions[len(manifest.Versions)-1].Version)
+}
+
+func (h *Handler) rawVersion(w http.ResponseWriter, r *http.Request) {
+	version, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil || version < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	h.rawVersionNumber(w, r, r.PathValue("id"), version)
+}
+
+func (h *Handler) rawVersionNumber(w http.ResponseWriter, r *http.Request, id string, version int) {
+	file, info, err := h.store.OpenArtifactVersion(id, version)
+	if err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, file)
+	}
+}
+
+func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
+	manifest, err := h.store.GetArtifact(r.PathValue("id"))
+	if err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	version := 0
+	if raw := r.PathValue("version"); raw != "" {
+		version, err = strconv.Atoi(raw)
+		if err != nil || version < 1 || version > len(manifest.Versions) {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	page, err := pages.ReadFile("web/viewer.html")
+	if err != nil {
+		http.Error(w, "artifact viewer unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(page)
+}
+
+func (h *Handler) writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, blobstore.ErrNotFound), errors.Is(err, blobstore.ErrInvalid):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, blobstore.ErrUnauthorized):
+		http.Error(w, "invalid artifact write token", http.StatusForbidden)
+	case errors.Is(err, blobstore.ErrQuota):
+		http.Error(w, "relay storage quota exceeded", http.StatusInsufficientStorage)
+	default:
+		http.Error(w, "artifact storage error", http.StatusInternalServerError)
+	}
+}
+
+func validID(id string) bool {
+	if len(id) < 10 || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}

@@ -1,0 +1,158 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"omp-artifacts-extension/relay/internal/artifact"
+	"omp-artifacts-extension/relay/internal/blobstore"
+	"omp-artifacts-extension/relay/internal/collab"
+	"omp-artifacts-extension/relay/internal/share"
+)
+
+type Config struct {
+	ListenAddr       string
+	DataDir          string
+	WebRoot          string
+	TLSCert          string
+	TLSKey           string
+	ShareMaxBytes    int64
+	ArtifactMaxBytes int64
+	StorageMaxBytes  int64
+	StorageMaxItems  int64
+	MaxRooms         int
+	MaxGuests        int
+	AllowedOrigins   []string
+	EnableArtifacts  bool
+}
+
+type Server struct {
+	httpServer *http.Server
+	hub        *collab.Hub
+	config     Config
+}
+
+func New(config Config) (*Server, error) {
+	if config.ListenAddr == "" {
+		config.ListenAddr = ":7475"
+	}
+	if config.DataDir == "" {
+		return nil, errors.New("data directory is required")
+	}
+	if config.ShareMaxBytes < 0 || config.ArtifactMaxBytes < 0 || config.StorageMaxBytes < 0 || config.StorageMaxItems < 0 {
+		return nil, errors.New("storage size and item limits cannot be negative")
+	}
+	if config.ShareMaxBytes == 0 {
+		config.ShareMaxBytes = 1_000_000
+	}
+	if config.ArtifactMaxBytes == 0 {
+		config.ArtifactMaxBytes = 32 << 20
+	}
+	if config.StorageMaxBytes == 0 {
+		config.StorageMaxBytes = 5 << 30
+	}
+	if config.StorageMaxItems == 0 {
+		config.StorageMaxItems = 100_000
+	}
+	if config.MaxRooms < 0 || config.MaxGuests < 0 {
+		return nil, errors.New("room and guest limits cannot be negative")
+	}
+	if config.MaxGuests <= 0 {
+		config.MaxGuests = 256
+	}
+	for _, origin := range config.AllowedOrigins {
+		if strings.TrimSpace(origin) == "*" {
+			return nil, errors.New("wildcard WebSocket origins are unsafe; configure explicit origins")
+		}
+	}
+	if (config.TLSCert == "") != (config.TLSKey == "") {
+		return nil, errors.New("TLS certificate and key must be provided together")
+	}
+	if config.WebRoot != "" {
+		root, err := filepath.Abs(config.WebRoot)
+		if err != nil {
+			return nil, fmt.Errorf("resolve collab web root: %w", err)
+		}
+		info, err := os.Stat(filepath.Join(root, "index.html"))
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("collab web root %q must contain a regular index.html", root)
+		}
+		config.WebRoot = root
+	}
+	store, err := blobstore.New(config.DataDir, config.StorageMaxBytes, config.StorageMaxItems)
+	if err != nil {
+		return nil, err
+	}
+	hub := collab.New(collab.Config{MaxRooms: config.MaxRooms, MaxGuests: config.MaxGuests, OriginPatterns: config.AllowedOrigins})
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", healthz)
+	mux.Handle("GET /r/{roomID}", hub)
+	share.NewHandler(store, config.ShareMaxBytes).Register(mux)
+	if config.EnableArtifacts {
+		artifact.NewHandler(store, config.ArtifactMaxBytes).Register(mux)
+	}
+	mux.Handle("/", webHandler(config.WebRoot))
+	return &Server{
+		hub:    hub,
+		config: config,
+		httpServer: &http.Server{
+			Addr:              config.ListenAddr,
+			Handler:           requestHeaders(mux),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       90 * time.Second,
+			MaxHeaderBytes:    64 << 10,
+		},
+	}, nil
+}
+func (s *Server) Handler() http.Handler { return s.httpServer.Handler }
+
+func (s *Server) ListenAndServe() error {
+	if s.config.TLSCert != "" {
+		return s.httpServer.ListenAndServeTLS(s.config.TLSCert, s.config.TLSKey)
+	}
+	return s.httpServer.ListenAndServe()
+}
+
+func (s *Server) Shutdown() {
+	s.hub.CloseAll()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.httpServer.Shutdown(ctx)
+}
+
+func healthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "omp-relay", "version": 1})
+}
+
+func requestHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func webHandler(root string) http.Handler {
+	if root != "" {
+		return http.FileServer(http.Dir(root))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>omp relay</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:48rem;margin:4rem auto;padding:0 1rem}code{background:#eee;padding:.1rem .3rem}</style></head><body><h1>omp relay is running</h1><p>Collab WebSocket, session sharing, and the optional artifact API are available.</p><p>To enable the browser collab guest, build <code>packages/collab-web</code> with <code>bun run build</code> and restart with <code>--web-root path/to/dist</code>.</p><p>CLI clients can connect directly to <code>/r/&lt;roomId&gt;?role=host|guest</code>.</p></body></html>`))
+	})
+}

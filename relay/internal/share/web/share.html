@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>omp shared session</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#17191d;--muted:#68707d;--line:#d9dee7;--panel:#f5f7fa;--user:#edf5ff;--assistant:#f3f4f6;--accent:#0969da}
+@media(prefers-color-scheme:dark){:root{--bg:#101318;--fg:#e6e8eb;--muted:#969eaa;--line:#303640;--panel:#171b22;--user:#152335;--assistant:#1b2028;--accent:#70aaff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:900px;margin:0 auto;padding:24px 18px 64px}h1{font-size:1.55rem;overflow-wrap:anywhere}#status{padding:12px;border:1px solid var(--line);border-radius:8px;color:var(--muted)}.meta{color:var(--muted);font-size:.9rem}.entry{border:1px solid var(--line);border-radius:10px;margin:14px 0;padding:12px 16px}.entry.user{background:var(--user)}.entry.assistant{background:var(--assistant)}.role{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.06em}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:.4rem 0;font:inherit}details{margin-top:.5rem}summary{cursor:pointer;color:var(--muted)}.error{color:#d1242f;border-color:#d1242f}.badge{border:1px solid var(--line);border-radius:999px;padding:2px 8px;color:var(--muted);font-size:.78rem}
+</style>
+</head>
+<body><main><h1 id="title">omp shared session</h1><p id="status" role="status">Decrypting encrypted session in this browser…</p><p id="meta" class="meta"></p><section id="entries"></section></main>
+<script>
+(() => {
+  const status = document.getElementById("status");
+  const base64url = value => {
+    if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("Share key is not valid base64url.");
+    const b64 = value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - value.length % 4) % 4);
+    const bin = atob(b64);
+    return Uint8Array.from(bin, ch => ch.charCodeAt(0));
+  };
+  const textOf = content => {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content.map(block => {
+      if (!block || typeof block !== "object") return "";
+      if (block.type === "text") return block.text || "";
+      if (block.type === "thinking") return "[Thinking]\n" + (block.thinking || "");
+      if (block.type === "image") return "[Image]";
+      if (block.type === "toolCall") return "[Tool call: " + (block.name || block.toolName || "tool") + "]\n" + JSON.stringify(block.arguments || {}, null, 2);
+      return "";
+    }).filter(Boolean).join("\n\n");
+  };
+  function appendText(parent, text) {
+    const pre = document.createElement("pre");
+    pre.textContent = text;
+    parent.appendChild(pre);
+  }
+  function render(data) {
+    const header = data && data.header || {};
+    const title = typeof header.title === "string" && header.title ? header.title : "omp shared session";
+    document.title = title + " — omp session";
+    document.getElementById("title").textContent = title;
+    const meta = [];
+    if (header.cwd) meta.push(header.cwd);
+    if (header.id) meta.push("session " + header.id);
+    document.getElementById("meta").textContent = meta.join(" · ");
+    const container = document.getElementById("entries");
+    const entries = Array.isArray(data && data.entries) ? data.entries : [];
+    let rendered = 0;
+    for (const entry of entries) {
+      if (!entry || entry.type !== "message" || !entry.message) continue;
+      const message = entry.message;
+      const role = message.role || "message";
+      const body = textOf(message.content);
+      const card = document.createElement("article");
+      card.className = "entry " + (role === "user" ? "user" : "assistant");
+      const label = document.createElement("div");
+      label.className = "role";
+      label.textContent = role;
+      card.appendChild(label);
+      if (body) appendText(card, body);
+      if (!body && message.content) appendText(card, "[content omitted by this viewer]");
+      container.appendChild(card);
+      rendered++;
+    }
+    if (!rendered) {
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(data, null, 2);
+      container.appendChild(pre);
+    }
+    status.textContent = "Decrypted locally. The relay never receives the key or plaintext.";
+  }
+  async function load() {
+    const match = /^\/s\/([A-Za-z0-9_-]{10,64})\/?$/.exec(location.pathname);
+    if (!match) throw new Error("Expected a /s/<id> share URL.");
+    const keyBytes = base64url(location.hash.slice(1));
+    if (keyBytes.byteLength !== 32) throw new Error("Share key must decode to 32 bytes.");
+    const response = await fetch("/s/" + match[1] + "/raw", { cache: "no-store" });
+    if (response.status === 404 || response.status === 410) throw new Error("This share does not exist or has expired.");
+    if (!response.ok) throw new Error("Share fetch failed: HTTP " + response.status);
+    const sealed = new Uint8Array(await response.arrayBuffer());
+    if (sealed.byteLength <= 12) throw new Error("Sealed session is truncated.");
+    const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["decrypt"]);
+    let plain;
+    try {
+      plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12));
+    } catch {
+      throw new Error("Decryption failed: wrong or corrupted share key.");
+    }
+    const jsonStream = new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"));
+    render(await new Response(jsonStream).json());
+  }
+  load().catch(error => {
+    status.classList.add("error");
+    status.textContent = error instanceof Error ? error.message : String(error);
+  });
+})();
+</script>
+</body></html>
