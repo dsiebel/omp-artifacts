@@ -9,25 +9,34 @@ This repository starts from the working extension previously installed at
 omp provides the extension API and Bun runtime. The `omp.extensions` manifest in
 `package.json` makes this directory loadable as an extension package.
 
-## Install from this checkout
+## Install
 
-Add the repository directory to the active omp `config.yml` `extensions` list
-(default user config: `~/.omp/agent/config.yml`):
-
-```yaml
-extensions:
-  - /absolute/path/to/omp-artifacts-extension
-```
-
-Alternatively, load it for one invocation:
+Install from this repository. The `omp.extensions` manifest resolves
+`./src/index.ts`; there is no build step.
 
 ```sh
-omp --no-extensions --extension /absolute/path/to/omp-artifacts-extension
+omp plugin install 'ssh://git@git.home.dsiebel.de/OSS/omp-artifacts.git#v0.1.0'
 ```
 
-The package manifest resolves `./src/index.ts`. The existing per-user extension
-can remain installed while this checkout is developed; remove that old entry if
-you configure both, to avoid registering the same tools and commands twice.
+Pin a tag or commit for reproducible hosts. `omp plugin upgrade omp-artifacts` only
+moves the checkout when the recorded ref is a branch.
+
+For local development, link the checkout instead:
+
+```sh
+omp plugin link "$PWD"
+```
+
+Or load it for one invocation without touching plugin state:
+
+```sh
+omp --no-extensions --extension "$PWD"
+```
+
+Register the extension once: an installed plugin package, a `config.yml`
+`extensions` entry, and a copy under `~/.omp/agent/extensions/` are three different
+absolute paths that each register the same tools. Remove the old per-user
+`~/.omp/agent/extensions/artifacts.ts` when switching to the package.
 
 ## Capabilities
 
