@@ -40,8 +40,9 @@ for multiple origins).
 | `POST /s` | Store an AES-256-GCM share blob; raw body, `application/octet-stream`; returns `{"id":"…"}` |
 | `GET /s/<id>` | Client-side share viewer; key stays in URL fragment |
 | `GET /s/<id>/raw` | Original encrypted share bytes |
-| `POST /a` | Create an encrypted artifact version; returns id, v1 |
-| `PUT /a/<id>` | Append an immutable artifact version |
+| `GET /a?limit=<1..500>&cursor=<token>` | Global paginated list of public artifact metadata (default page size 100) |
+| `POST /a` | Create an encrypted artifact version; returns id, v1, and a write token |
+| `PUT /a/<id>` | Append an immutable version; requires that artifact's write token |
 | `GET /a/<id>` | Client-side artifact viewer, latest version |
 | `GET /a/<id>/v/<n>` | Client-side artifact viewer for a version |
 | `GET /a/<id>/meta` | Public artifact manifest (title/kind/size/version metadata) |
@@ -102,29 +103,34 @@ cards. The raw encrypted blob and link format remain compatible with omp's
 
 ## Artifact add-on contract
 
-Artifacts are intentionally a separate `/a` namespace and can be disabled
-independently. The relay stores ciphertext only; the title, kind, size, and
-version manifest are public metadata.
+Artifacts are a separate `/a` add-on and can be disabled independently of the
+core `/r` and `/s` endpoints. Blobs are encrypted; artifact titles, kinds, notes,
+sizes, and version history are public metadata.
+
+`GET /a` returns a global paginated list; it accepts `limit` from 1–500 (default
+100) and a `cursor` from the prior page. Listing is intentionally public and
+global; it never returns content keys or write tokens.
 
 Create with `POST /a` or append with `PUT /a/<id>`:
 
 - `Content-Type: application/octet-stream`
 - `X-Artifact-Title: <title>` (1–200 printable characters)
 - `X-Artifact-Kind: md|html|svg|csv|txt|json|png|jpeg|gif|webp`
+- Optional `X-Artifact-Note` (up to 300 characters)
 - Body: `[12-byte IV][AES-256-GCM ciphertext+tag]` of the document bytes.
 
-`POST /a` returns an id and a fresh 16-byte base64url `writeToken`. The client
-keeps its 32-byte AES key and this token in the link fragment as
-`base64url(AES-key || writeToken)`; a view-only link may omit the token. `PUT`
-requires the token in `X-Artifact-Write-Token`. The relay persists only its
-SHA-256 hash, checks it in constant time, and never accepts an unauthenticated
-version overwrite. Versions reuse the same AES key and write token. The metadata
-endpoint exposes title, kind, size, and version history, but never the token.
+`POST /a` returns an id, version 1, and a fresh 16-byte base64url `writeToken`.
+`PUT /a/<id>` requires that token in `X-Artifact-Write-Token`; the relay persists
+only its SHA-256 hash, checks it in constant time, and rejects unauthenticated
+version updates. Versions reuse the same AES key and write token. Keep the write
+token local; a view-only link uses just the 32-byte AES key in its `#` fragment.
+Combining the AES key and write token into a 48-byte full link grants update
+capability to anyone who receives it.
 
-The viewer decrypts in-browser and renders markdown/CSV/JSON/images; HTML is
-rendered in a sandboxed iframe. For remote OMP integration, set the shareable
-base to `https://relay.example.com/a`; upload to that base, then form
-`https://relay.example.com/a/<id>#<base64url-key-and-write-token>`.
+The client can form `https://relay.example.com/a/<id>#<base64url-key>` from the
+configured `https://relay.example.com/a` upload base. The viewer decrypts
+in-browser and renders markdown/CSV/JSON/images; HTML is rendered in a sandboxed
+iframe.
 
 ## Configuration
 

@@ -19,6 +19,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { homedir } from "node:os";
 import type { Server } from "bun";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { configuredRemoteBase, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteViewerURL } from "./remote";
 
 // ---------------------------------------------------------------- config
 
@@ -38,6 +39,41 @@ const VIEWER_BASE = `http://${HOST}:${PORT}`;
 
 export const KINDS = ["md", "html", "svg", "csv", "txt", "json", "png", "jpeg", "gif", "webp"] as const;
 export type Kind = (typeof KINDS)[number];
+
+interface RemoteVersion {
+	version: number;
+	title: string;
+	kind: Kind;
+	bytes: number;
+	createdAt: string;
+	note?: string;
+}
+
+interface RemoteManifest {
+	schema: number;
+	id: string;
+	title: string;
+	kind: Kind;
+	createdAt: string;
+	updatedAt: string;
+	versions: RemoteVersion[];
+}
+
+interface RemoteArtifactState {
+	schema: 1;
+	base: string;
+	id: string;
+	title: string;
+	kind: Kind;
+	version: number;
+	key: string;
+	writeToken: string;
+}
+
+interface RemoteListPage {
+	artifacts: RemoteManifest[];
+	nextCursor: string;
+}
 const TEXT_KINDS: Record<string, true> = { md: true, html: true, svg: true, csv: true, txt: true, json: true };
 const isTextKind = (kind: string) => Object.hasOwn(TEXT_KINDS, kind);
 
@@ -82,6 +118,8 @@ const EXT_TO_KIND: Record<string, Kind> = {
 };
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+const REMOTE_ID_RE = /^[A-Za-z0-9_-]{10,64}$/;
 const MAX_VERSION_BYTES = 32 * 1024 * 1024;
 const MAX_INLINE_BYTES = 2 * 1024 * 1024;
 const MAX_RENDER_CHARS = 1_000_000;
@@ -858,7 +896,7 @@ export interface PublishInput {
 export interface PublishOutcome {
 	id: string;
 	version: number;
-	path: string;
+	path: string | null;
 	url: string | null;
 	text: string;
 	details: Record<string, unknown>;
@@ -873,15 +911,23 @@ function kindOrThrow(kind: string | undefined): Kind {
 	return k as Kind;
 }
 
+function activeBackend(): "local" | "remote" {
+	return process.env.OMP_ARTIFACTS_REMOTE_URL?.trim() ? "remote" : "local";
+}
+
+function rejectBackendOverride(flags: Record<string, string | boolean>): void {
+	if (Object.hasOwn(flags, "remote") || Object.hasOwn(flags, "destination")) {
+		throw new ArtifactError("backend is selected automatically: set OMP_ARTIFACTS_REMOTE_URL for remote artifacts, or unset it for local artifacts");
+	}
+}
+
 export async function publishCore(input: PublishInput, ctx: unknown): Promise<PublishOutcome> {
 	const title = typeof input.title === "string" ? input.title.trim() : "";
 	if (!title) throw new ArtifactError("a non-empty `title` is required");
 	const hasContent = input.content !== undefined && input.content !== null;
 	const hasSource = input.source !== undefined && input.source !== null;
 	if (hasContent === hasSource) {
-		throw new ArtifactError(
-			"provide exactly one of `content` (inline text) or `source` (file path or local:// URL)",
-		);
+		throw new ArtifactError("provide exactly one of `content` (inline text) or `source` (file path or local:// URL)");
 	}
 
 	let data: Uint8Array;
@@ -890,14 +936,10 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 		const content = input.content as string;
 		if (content.length === 0) throw new ArtifactError("`content` must be non-empty text");
 		if (content.length > MAX_INLINE_BYTES) {
-			throw new ArtifactError(
-				`content exceeds ${humanBytes(MAX_INLINE_BYTES)} — write a file and publish it via \`source\``,
-			);
+			throw new ArtifactError(`content exceeds ${humanBytes(MAX_INLINE_BYTES)} — write a file and publish it via \`source\``);
 		}
 		kind = kindOrThrow(input.kind);
-		if (!isTextKind(kind)) {
-			throw new ArtifactError(`kind "${kind}" requires \`source\` (binary kinds cannot be inlined)`);
-		}
+		if (!isTextKind(kind)) throw new ArtifactError(`kind "${kind}" requires \`source\` (binary kinds cannot be inlined)`);
 		data = new TextEncoder().encode(content);
 	} else {
 		const source = String(input.source);
@@ -906,15 +948,47 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 		try {
 			bytes = new Uint8Array(await readFile(path));
 		} catch (err) {
-			throw new ArtifactError(
-				`cannot read source ${source}${source.startsWith("local://") ? "" : ` (${path})`}: ${errMessage(err)}`,
-			);
+			throw new ArtifactError(`cannot read source ${source}${source.startsWith("local://") ? "" : ` (${path})`}: ${errMessage(err)}`);
 		}
-		if (bytes.byteLength > MAX_VERSION_BYTES) {
-			throw new ArtifactError(`source exceeds ${humanBytes(MAX_VERSION_BYTES)}`);
-		}
+		if (bytes.byteLength > MAX_VERSION_BYTES) throw new ArtifactError(`source exceeds ${humanBytes(MAX_VERSION_BYTES)}`);
 		kind = input.kind ? kindOrThrow(input.kind) : (EXT_TO_KIND[extname(path).toLowerCase()] ?? "md");
 		data = bytes;
+	}
+
+	if (activeBackend() === "remote") {
+		if (input.update && !input.id) {
+			throw new ArtifactError("remote updates require the remote artifact id returned by its first publish");
+		}
+		const remote = await publishRemote({
+			base: configuredRemoteBase(),
+			root: ROOT,
+			title,
+			kind,
+			note: input.note,
+			data,
+			...(input.id ? { id: input.id } : {}),
+		});
+		return {
+			id: remote.id,
+			version: remote.version,
+			path: null,
+			url: remote.url,
+			text:
+				`Published "${title}" v${remote.version} to remote (${kind}, ${humanBytes(data.byteLength)})` +
+				`\nRemote ID: ${remote.id}\nViewer: ${remote.url}` +
+				(remote.stateSaved
+					? "\nEdit credentials saved locally; the viewer link is read-only."
+					: `\nWARNING: published, but local update credentials could not be saved: ${remote.stateError}`),
+			details: {
+				destination: "remote",
+				id: remote.id,
+				version: remote.version,
+				kind,
+				bytes: data.byteLength,
+				url: remote.url,
+				writeTokenSaved: remote.stateSaved,
+			},
+		};
 	}
 
 	const res = await store.publish({
@@ -925,7 +999,6 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 		...(input.note ? { note: input.note } : {}),
 		...(input.update ? { update: true } : {}),
 	});
-
 	const srv = await ensureServer();
 	const url = srv.ok ? `${srv.url}/a/${res.id}` : null;
 	const text =
@@ -942,6 +1015,7 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 		url,
 		text,
 		details: {
+			destination: "local",
 			id: res.id,
 			version: res.version,
 			kind,
@@ -953,6 +1027,46 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 	};
 }
 
+
+async function remoteArtifactListText(limit: number | undefined, cursor: string | undefined) {
+	const base = configuredRemoteBase();
+	const page = await listRemote(base, limit ?? 100, cursor ?? "");
+	const lines = page.artifacts.map(manifest => {
+		const latest = manifest.versions[manifest.versions.length - 1];
+		return `- ${manifest.id}  "${manifest.title}"  [${manifest.kind}] v${latest.version} (${manifest.versions.length} versions, updated ${fmtDate(manifest.updatedAt)})`;
+	});
+	const text =
+		(lines.length ? lines.join("\n") : "No remote artifacts on this relay.") +
+		`\nRelay: ${base} (global public metadata)` +
+		(page.nextCursor ? `\nNext cursor: ${page.nextCursor}` : "");
+	return { text, details: { destination: "remote", count: page.artifacts.length, nextCursor: page.nextCursor, base } };
+}
+
+async function remoteArtifactGetText(input: {
+	id?: string;
+	link?: string;
+	version?: number;
+}): Promise<{ text: string; details: Record<string, unknown> }> {
+	const base = configuredRemoteBase();
+	const remote = await getRemoteArtifact({ base, root: ROOT, ...input });
+	const filePath = remote.path;
+	const header =
+		`"${remote.version.title}" ${remote.version.kind} v${remote.version.version} (${humanBytes(remote.version.bytes)})${remote.version.note ? ` — ${remote.version.note}` : ""}\n` +
+		`remote id: ${remote.manifest.id}\nlocal cache: ${filePath}\n`;
+	let body: string;
+	if (isTextKind(remote.version.kind)) {
+		const content = new TextDecoder().decode(remote.bytes);
+		body = content.length <= MAX_GET_INLINE
+			? content
+			: `${content.slice(0, MAX_GET_INLINE)}\n… truncated (${humanBytes(remote.version.bytes)} total) — read the cached file for the rest`;
+	} else {
+		body = `(binary ${remote.version.kind}) — read the cached file with the ordinary file tools`;
+	}
+	return {
+		text: header + body,
+		details: { destination: "remote", id: remote.manifest.id, version: remote.version.version, path: filePath },
+	};
+}
 // ---------------------------------------------------------------- command arg parsing
 
 export function tokenize(s: string): string[] {
@@ -980,7 +1094,7 @@ export function parseCommandArgs(raw: string): { pos: string[]; flags: Record<st
 	const tokens = tokenize(raw);
 	const pos: string[] = [];
 	const flags: Record<string, string | boolean> = {};
-	const valueFlags = ["title", "kind", "id", "note"];
+	const valueFlags = ["title", "kind", "id", "note", "destination", "limit", "cursor", "link"];
 	for (let i = 0; i < tokens.length; i++) {
 		const t = tokens[i];
 		if (t.startsWith("--")) {
@@ -1007,11 +1121,9 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 		name: "publish",
 		label: "Publish artifact",
 		description:
-			`Publish a report/document as a versioned artifact in the local artifact store and serve it on the local viewer. ` +
-			`Pass inline \`content\` (text kinds) or a \`source\` path (any kind; local:// URLs supported). ` +
-			`Kinds: ${KINDS.join(", ")} (default md, or inferred from the source extension). ` +
-			`Pass \`id\` of an existing artifact to add a new version to it, or \`update: true\` to version an existing artifact whose slug matches the title. ` +
-			`Returns the artifact id, version, viewer URL, and file path; the file is plain disk storage any tool can read.`,
+			`Publish using the configured artifacts backend: local when OMP_ARTIFACTS_REMOTE_URL is unset, encrypted remote when it is set. ` +
+			`Pass inline content or a source path. Kinds: ${KINDS.join(", ")}. For remote updates, pass the remote id returned by its first publish. ` +
+			`The remote viewer link is read-only; edit credentials are stored locally. Returns id, version, URL, and a local file path only for local publishes.`,
 		parameters: z.object({
 			title: z.string().optional(),
 			content: z.string().optional(),
@@ -1039,13 +1151,16 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 		name: "artifacts",
 		label: "Artifacts",
 		description:
-			`List published artifacts, or read one by id (latest or a specific version). ` +
-			`Text content is returned inline (bounded); binary kinds return metadata plus the file path. ` +
-			`Files live under ${ROOT} and can also be read with the ordinary read/grep/glob tools.`,
+			`List or read artifacts using the configured backend: local when OMP_ARTIFACTS_REMOTE_URL is unset, relay when set. ` +
+			`Remote listing exposes public metadata for all artifacts on the relay; remote get decrypts only when this installation has the key or you provide the viewer link. ` +
+			`Text content is returned inline (bounded); binary and large artifacts return a local cached file path.`,
 		parameters: z.object({
 			action: z.string().optional(),
 			id: z.string().optional(),
 			version: z.number().optional(),
+			link: z.string().optional(),
+			cursor: z.string().optional(),
+			limit: z.number().optional(),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
 			if (signal?.aborted) {
@@ -1053,7 +1168,12 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 			}
 			try {
 				const action = params.action ?? "list";
+				const backend = activeBackend();
 				if (action === "list") {
+					if (backend === "remote") {
+						const result = await remoteArtifactListText(params.limit, params.cursor);
+						return { content: [{ type: "text", text: result.text }], details: result.details };
+					}
 					const list = await store.list();
 					if (!list.length) {
 						return {
@@ -1069,26 +1189,33 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 						lines.join("\n") +
 						`\nStore: ${ROOT}` +
 						(up ? `\nViewer: ${VIEWER_BASE}` : "\nViewer not running — start it with /artifacts serve");
-					return { content: [{ type: "text", text }], details: { count: list.length } };
+					return { content: [{ type: "text", text }], details: { destination: "local", count: list.length } };
 				}
 				if (action === "get") {
-					if (typeof params.id !== "string" || !params.id.trim()) {
-						throw new ArtifactError('`id` is required for action "get"');
-					}
 					let version: number | undefined;
 					if (params.version !== undefined && params.version !== null) {
 						const n = Number(params.version);
-						if (!Number.isInteger(n) || n < 1) {
-							throw new ArtifactError(`invalid version: ${params.version}`);
-						}
+						if (!Number.isInteger(n) || n < 1) throw new ArtifactError(`invalid version: ${params.version}`);
 						version = n;
+					}
+					if (backend === "remote") {
+						if (typeof params.id !== "string" && typeof params.link !== "string") {
+							throw new ArtifactError('remote get requires an id previously published here or a full remote viewer `link`');
+						}
+						const result = await remoteArtifactGetText({
+							...(typeof params.id === "string" ? { id: params.id } : {}),
+							...(typeof params.link === "string" ? { link: params.link } : {}),
+							...(version === undefined ? {} : { version }),
+						});
+						return { content: [{ type: "text", text: result.text }], details: result.details };
+					}
+					if (typeof params.id !== "string" || !params.id.trim()) {
+						throw new ArtifactError('`id` is required for local action "get"');
 					}
 					const r = await store.readBytes(params.id.trim(), version);
 					if (!r) {
 						const known = (await store.list()).map((m) => m.id);
-						throw new ArtifactError(
-							`artifact "${params.id}" not found — known ids: ${known.join(", ") || "(none)"}`,
-						);
+						throw new ArtifactError(`artifact "${params.id}" not found — known ids: ${known.join(", ") || "(none)"}`);
 					}
 					const filePath = join(ROOT, r.manifest.id, r.version.file);
 					const head =
@@ -1097,16 +1224,15 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					let body: string;
 					if (isTextKind(r.version.kind)) {
 						const content = new TextDecoder().decode(r.bytes);
-						body =
-							content.length <= MAX_GET_INLINE
-								? content
-								: `${content.slice(0, MAX_GET_INLINE)}\n… truncated (${humanBytes(r.version.bytes)} total) — read the file above directly for the rest`;
+						body = content.length <= MAX_GET_INLINE
+							? content
+							: `${content.slice(0, MAX_GET_INLINE)}\n… truncated (${humanBytes(r.version.bytes)} total) — read the file above directly for the rest`;
 					} else {
 						body = `(binary ${r.version.kind}) — read the file above with the ordinary file tools`;
 					}
 					return {
 						content: [{ type: "text", text: head + body }],
-						details: { id: r.manifest.id, version: r.version.version, path: filePath },
+						details: { destination: "local", id: r.manifest.id, version: r.version.version, path: filePath },
 					};
 				}
 				throw new ArtifactError(`unknown action "${action}" — use "list" or "get"`);
@@ -1117,14 +1243,13 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("publish", {
-		description:
-			"Publish a file as a versioned artifact: /publish <path|local://name> [--title T] [--kind K] [--id slug] [--note N] [--update]",
+		description: "Publish a file using the configured backend: /publish <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]",
 		handler: async (args: string, ctx: CtxLike) => {
 			const { pos, flags } = parseCommandArgs(args ?? "");
 			const source = pos[0];
 			if (!source) {
 				ctx.ui?.notify(
-					"Usage: /publish <path|local://name> [--title T] [--kind K] [--id slug] [--note N] [--update]",
+					"Usage: /publish <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]",
 					"info",
 				);
 				return;
@@ -1134,6 +1259,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					? flags.title
 					: basename(source).replace(/\.[^.]+$/, "") || "Untitled";
 			try {
+				rejectBackendOverride(flags);
 				const out = await publishCore(
 					{
 						title,
@@ -1154,13 +1280,20 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("artifacts", {
-		description: "Artifacts viewer: /artifacts [open [id]|list|serve|stop]",
+		description: "Artifacts: /artifacts [open [id]|list [--limit N] [--cursor C]|serve|stop]",
 		handler: async (args: string, ctx: CtxLike) => {
-			const { pos } = parseCommandArgs(args ?? "");
+			const { pos, flags } = parseCommandArgs(args ?? "");
 			const sub = (pos[0] ?? "open").toLowerCase();
 			const notify = (message: string) => ctx.ui?.notify(message, "info");
 			try {
+				rejectBackendOverride(flags);
 				if (sub === "list") {
+					if (activeBackend() === "remote") {
+						const limit = typeof flags.limit === "string" ? Number(flags.limit) : 100;
+						const page = await remoteArtifactListText(limit, typeof flags.cursor === "string" ? flags.cursor : undefined);
+						notify(page.text);
+						return;
+					}
 					const list = await store.list();
 					notify(
 						list.length
@@ -1176,23 +1309,25 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 				}
 				if (sub === "serve") {
 					const r = await ensureServer();
-					notify(
-						r.ok
-							? `Artifacts viewer: ${r.url}${r.reused ? " (reused)" : ""}`
-							: `Artifacts viewer failed: ${r.error}`,
-					);
+					notify(r.ok ? `Artifacts viewer: ${r.url}${r.reused ? " (reused)" : ""}` : `Artifacts viewer failed: ${r.error}`);
 					return;
 				}
 				if (sub === "stop") {
-					notify(
-						stopServer()
-							? "Artifacts viewer stopped"
-							: "Not serving from this process (it may be served by another omp session)",
-					);
+					notify(stopServer() ? "Artifacts viewer stopped" : "Not serving from this process (it may be served by another omp session)");
 					return;
 				}
 				if (sub === "open" || sub === "view") {
 					const id = pos[1];
+					if (activeBackend() === "remote") {
+						if (!id) throw new ArtifactError("/artifacts open <remote-id> requires an id when the remote backend is configured");
+						const base = configuredRemoteBase();
+						const remoteState = await loadRemoteState(ROOT, base, id);
+						if (!remoteState) throw new ArtifactError(`no locally saved view key for remote artifact ${id}; use the artifacts tool with its viewer link`);
+						const url = remoteViewerURL(base, id, remoteState.key);
+						if (ctx.mode === "tui") openBrowser(url);
+						else notify(url);
+						return;
+					}
 					if (id && !(await store.get(id).catch(() => undefined))) {
 						notify(`No artifact "${id}" — try /artifacts list`);
 						return;
@@ -1205,9 +1340,9 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					const url = id ? `${r.url}/a/${id}` : `${r.url}/`;
 					if (ctx.mode === "tui") openBrowser(url);
 					else notify(url);
-				} else {
-					notify("Usage: /artifacts [open [id]|list|serve|stop]");
+					return;
 				}
+				notify("Usage: /artifacts [open [id]|list [--limit N] [--cursor C]|serve|stop]");
 			} catch (err) {
 				notify(`Error: ${errMessage(err)}`);
 			}

@@ -43,15 +43,18 @@ absolute paths that each register the same tools. Remove the old per-user
 ### Agent tools
 
 - `publish` — publish inline text or a filesystem/`local://` source as a versioned
-  artifact. Supported kinds: `md`, `html`, `svg`, `csv`, `txt`, `json`, `png`,
-  `jpeg`, `gif`, `webp`. Use `id` or `update: true` to add a version.
-- `artifacts` — list artifacts or get a text artifact by id and version.
+  artifact using the configured backend: local when `OMP_ARTIFACTS_REMOTE_URL` is
+  unset, encrypted remote when set. Supported kinds: `md`, `html`, `svg`, `csv`,
+  `txt`, `json`, `png`, `jpeg`, `gif`, `webp`. Use `id` to add a version.
+- `artifacts` — list/get from the same configured backend; remote list shows public
+  relay metadata, while remote get decrypts artifacts this installation can access.
 
 ### Commands
 
-- `/publish <path|local://name> [--title T] [--kind K] [--id slug] [--note N] [--update]`
-- `/artifacts` opens the index; `/artifacts open <id>` opens one artifact;
-  `/artifacts list`, `/artifacts serve`, and `/artifacts stop` manage the local viewer.
+- `/publish <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]`
+- `/artifacts list [--limit N] [--cursor C]` lists the configured backend.
+  `/artifacts open <id>` opens a local artifact or one published by this installation.
+  `/artifacts serve` and `/artifacts stop` manage the local viewer.
 
 ### Storage and viewer
 
@@ -66,9 +69,39 @@ Environment overrides:
 - `OMP_ARTIFACTS_PORT` — viewer port (default `7490`)
 - `OMP_ARTIFACTS_HOST` — bind address (default `127.0.0.1`; keep loopback)
 - `OMP_ARTIFACTS_AUTOSTART=1` — start the viewer at extension load
+- `OMP_ARTIFACTS_REMOTE_URL` — relay artifact base, e.g. `https://relay.example.com/a`;
+  when set, selects remote for publish/list/get; when unset, selects local.
+
 
 See `~/.omp/artifacts/README.md` in the existing local installation for fuller
 route and security notes.
+
+## Remote publishing
+
+Backend selection is automatic and shared by the `publish` and `artifacts` tools and
+their slash commands. If `OMP_ARTIFACTS_REMOTE_URL` is unset, publish/list/get use
+the local store. If it is set, those operations use the configured relay; there is
+no per-command local/remote override.
+
+Remote publishing encrypts documents client-side with AES-256-GCM before upload.
+The extension saves the AES key and per-artifact write token in owner-only files
+under `~/.omp/artifacts/.remote/`; those credentials are not included in the
+returned viewer link. The relay returns random ids, so pass the remote id to add a
+version.
+
+`/artifacts list` lists the configured backend. Remote listing exposes global
+metadata (titles, kinds, notes, and version history) to all relay clients; content
+remains encrypted. Remote `get` can decrypt an id published by this installation,
+or a supplied viewer link. Decrypted remote files are cached under
+`.remote-cache/` for ordinary `read`, `grep`, and other agent tools. A remote link
+with only its 32-byte key is view-only; the local write token is required for
+version updates. `/artifacts open <id>` opens a remote artifact only when this
+installation has its viewing key. The `serve` and `stop` subcommands continue to
+manage the local viewer.
+
+`OMP_ARTIFACTS_REMOTE_URL` is environment-based; this extension cannot add a
+custom setting to OMP's Settings panel. Use the active process environment to
+configure it.
 
 ## Development smoke check
 

@@ -68,7 +68,7 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 	_ = tooLargeShare.Body.Close()
 
 	artifactV1 := bytes.Repeat([]byte{0x11}, 28)
-	artifactHeaders := map[string]string{"X-Artifact-Title": "Relay report", "X-Artifact-Kind": "md"}
+	artifactHeaders := map[string]string{"X-Artifact-Title": "Relay report", "X-Artifact-Kind": "md", "X-Artifact-Note": "first version"}
 	artifactResponse := postBlob(t, s.URL+"/a", artifactV1, artifactHeaders)
 	if artifactResponse.StatusCode != http.StatusCreated {
 		body, _ := io.ReadAll(artifactResponse.Body)
@@ -92,14 +92,15 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 		Title    string `json:"title"`
 		Kind     string `json:"kind"`
 		Versions []struct {
-			Version int `json:"version"`
-			Bytes   int `json:"bytes"`
+			Version int    `json:"version"`
+			Bytes   int    `json:"bytes"`
+			Note    string `json:"note"`
 		} `json:"versions"`
 	}
 	if err := json.Unmarshal(metaBytes, &manifest); err != nil || status != http.StatusOK {
 		t.Fatalf("artifact metadata status=%d err=%v body=%s", status, err, metaBytes)
 	}
-	if manifest.Title != "Relay report" || manifest.Kind != "md" || len(manifest.Versions) != 1 || manifest.Versions[0].Version != 1 {
+	if manifest.Title != "Relay report" || manifest.Kind != "md" || len(manifest.Versions) != 1 || manifest.Versions[0].Version != 1 || manifest.Versions[0].Note != "first version" {
 		t.Fatalf("artifact metadata = %+v", manifest)
 	}
 	artifactPage, status := getBytes(t, s.URL+"/a/"+artifactResult.ID)
@@ -117,7 +118,7 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 
 	artifactV2 := bytes.Repeat([]byte{0x22}, 29)
 	updateHeaders := map[string]string{
-		"X-Artifact-Title": "Relay report v2", "X-Artifact-Kind": "html",
+		"X-Artifact-Title": "Relay report v2", "X-Artifact-Kind": "html", "X-Artifact-Note": "second version",
 		"X-Artifact-Write-Token": artifactResult.WriteToken,
 	}
 	put := putBlob(t, s.URL+"/a/"+artifactResult.ID, artifactV2, updateHeaders)
@@ -134,6 +135,10 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 	_ = put.Body.Close()
 	if versionResult.Version != 2 {
 		t.Fatalf("new artifact version=%d, want 2", versionResult.Version)
+	}
+	metaBytes, status = getBytes(t, s.URL+"/a/"+artifactResult.ID+"/meta")
+	if err := json.Unmarshal(metaBytes, &manifest); err != nil || status != http.StatusOK || manifest.Versions[1].Note != "second version" {
+		t.Fatalf("artifact version note was not preserved: status=%d err=%v manifest=%+v", status, err, manifest)
 	}
 	secondRaw, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/v/2/raw")
 	if status != http.StatusOK || !bytes.Equal(secondRaw, artifactV2) {
@@ -169,6 +174,67 @@ func TestArtifactEndpointCanBeDisabledWithoutDisablingCoreShare(t *testing.T) {
 	_ = shareResponse.Body.Close()
 }
 
+func TestGlobalArtifactListIsPaginatedAndPublic(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{EnableArtifacts: true})
+	for _, title := range []string{"Global report one", "Global report two", "Global report three"} {
+		response := postBlob(t, s.URL+"/a", bytes.Repeat([]byte{0x31}, 28), map[string]string{
+			"X-Artifact-Title": title, "X-Artifact-Kind": "md",
+		})
+		if response.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(response.Body)
+			t.Fatalf("artifact create %q status=%d body=%s", title, response.StatusCode, body)
+		}
+		_ = response.Body.Close()
+	}
+	type item struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	type page struct {
+		Artifacts  []item `json:"artifacts"`
+		NextCursor string `json:"nextCursor"`
+	}
+	response, err := http.Get(s.URL + "/a?limit=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first page
+	if err := json.NewDecoder(response.Body).Decode(&first); err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || len(first.Artifacts) != 2 || first.NextCursor == "" {
+		t.Fatalf("first page status=%d body=%+v", response.StatusCode, first)
+	}
+	response, err = http.Get(s.URL + "/a?limit=2&cursor=" + first.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var second page
+	if err := json.NewDecoder(response.Body).Decode(&second); err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || len(second.Artifacts) != 1 || second.NextCursor != "" {
+		t.Fatalf("second page status=%d body=%+v", response.StatusCode, second)
+	}
+	seen := map[string]struct{}{}
+	for _, artifact := range append(first.Artifacts, second.Artifacts...) {
+		seen[artifact.ID] = struct{}{}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("global pages returned %d ids, want 3", len(seen))
+	}
+	invalid, err := http.Get(s.URL + "/a?limit=501")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = invalid.Body.Close()
+	if invalid.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid list limit status=%d, want 400", invalid.StatusCode)
+	}
+}
+
 func TestConfiguredCollabWebRootServed(t *testing.T) {
 	webRoot := filepath.Join(t.TempDir(), "dist")
 	if err := os.MkdirAll(webRoot, 0o700); err != nil {
@@ -197,6 +263,67 @@ func TestDefaultLandingAndCollabRoute(t *testing.T) {
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid collab role status=%d, want 400", response.StatusCode)
+	}
+}
+
+func TestGlobalArtifactListIsPaginatedAndUnauthenticated(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{EnableArtifacts: true})
+	for _, title := range []string{"Shared One", "Shared Two", "Shared Three"} {
+		response := postBlob(t, s.URL+"/a", bytes.Repeat([]byte{0x51}, 28), map[string]string{
+			"X-Artifact-Title": title, "X-Artifact-Kind": "md",
+		})
+		if response.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(response.Body)
+			t.Fatalf("artifact create %q status=%d body=%s", title, response.StatusCode, body)
+		}
+		_ = response.Body.Close()
+	}
+	type listItem struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	type listResponse struct {
+		Artifacts  []listItem `json:"artifacts"`
+		NextCursor string     `json:"nextCursor"`
+	}
+	response, err := http.Get(s.URL + "/a?limit=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first listResponse
+	if err := json.NewDecoder(response.Body).Decode(&first); err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || len(first.Artifacts) != 2 || first.NextCursor == "" {
+		t.Fatalf("first global list page status=%d body=%+v", response.StatusCode, first)
+	}
+	response, err = http.Get(s.URL + "/a?limit=2&cursor=" + first.NextCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var second listResponse
+	if err := json.NewDecoder(response.Body).Decode(&second); err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK || len(second.Artifacts) != 1 || second.NextCursor != "" {
+		t.Fatalf("second global list page status=%d body=%+v", response.StatusCode, second)
+	}
+	seen := map[string]struct{}{}
+	for _, item := range append(first.Artifacts, second.Artifacts...) {
+		seen[item.ID] = struct{}{}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("global pages returned %d unique artifacts, want 3", len(seen))
+	}
+	invalid, err := http.Get(s.URL + "/a?cursor=not-a-valid-cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = invalid.Body.Close()
+	if invalid.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid cursor status=%d, want 400", invalid.StatusCode)
 	}
 }
 
