@@ -29,6 +29,17 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 	if response.StatusCode != http.StatusOK || health["service"] != "omp-relay" {
 		t.Fatalf("healthz status=%d body=%v", response.StatusCode, health)
 	}
+	if collabweb.Assets == nil {
+		if _, ok := health["collabWeb"]; ok {
+			t.Fatalf("healthz reported collabWeb without an embedded client: %v", health)
+		}
+	} else {
+		meta, ok := health["collabWeb"].(map[string]any)
+		proto, protoOK := meta["proto"].(float64)
+		if !ok || !protoOK || meta["ref"] == "" || proto < 1 {
+			t.Fatalf("healthz collabWeb = %v, want ref and proto", health["collabWeb"])
+		}
+	}
 	invalidRole, err := http.Get(s.URL + "/r/relay_room_12345?role=unknown")
 	if err != nil {
 		t.Fatal(err)

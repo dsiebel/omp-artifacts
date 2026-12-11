@@ -106,8 +106,29 @@ go build -tags relayweb -o omp-relay ./cmd/omp-relay
 ```
 
 Keep the pinned ref in step with the omp CLI version operators run: the browser
-guest and the host speak the same collab wire protocol. To bump it, change the
-commit in `collab-web.ref` and rebuild.
+guest and the host speak the same collab wire protocol. The build records the ref
+and `COLLAB_PROTO` in `/healthz` under `collabWeb`, and a scheduled workflow
+compares the pinned ref with the latest oh-my-pi release and opens a ref-bump PR
+when the protocol changes. To bump manually, change the commit in
+`collab-web.ref` and rebuild.
+
+#### Client compatibility
+
+The relay serves one client build, and a host rejects a guest whose `hello`
+carries a different `COLLAB_PROTO`:
+
+- Same protocol, different omp version: the browser guest works. Host frames it
+  does not know are ignored, so it only misses newer UI.
+- Different protocol: the guest ends with the host's
+  `protocol mismatch: host speaks vN, guest sent vM` message. CLI and TUI guests
+  on a matching omp version are unaffected.
+- Mixed protocols on one relay: no single browser client can serve both. Serve a
+  matching static client with `--web-root` and point `/collab` links at it with
+  `collab.webUrl`, or split the fleets across relays.
+
+`/healthz` reports the embedded build as
+`"collabWeb": {"ref": "<commit>", "proto": <n>}` so operators can alert when it
+lags the omp version they run.
 
 `--web-root` still overrides the embedded client with any static `dist` directory,
 for hosting the client separately or testing a local build. Plain `go build`

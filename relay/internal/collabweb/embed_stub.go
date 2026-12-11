@@ -2,5 +2,5 @@
 
 package collabweb
 
-// Assets stays nil: this build carries no browser guest client. Use a release
-// binary, build with -tags relayweb, or pass --web-root.
+// Assets and Metadata stay zero: this build carries no browser guest client.
+// Use a release binary, build with -tags relayweb, or pass --web-root.

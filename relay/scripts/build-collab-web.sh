@@ -89,6 +89,13 @@ bun install --frozen-lockfile --ignore-scripts
 cd "$work/src/packages/collab-web"
 bun run build
 
+proto=$(sed -n 's/^export const COLLAB_PROTO = \([0-9][0-9]*\);$/\1/p' "$work/src/packages/wire/src/index.ts" | head -n 1)
+if [ -z "$proto" ]; then
+	echo "cannot read COLLAB_PROTO from packages/wire/src/index.ts" >&2
+	exit 1
+fi
+printf '{"ref":"%s","proto":%s}\n' "$ref" "$proto" >dist/.relay-web.json
+
 if [ ! -f dist/index.html ]; then
 	echo "collab-web build produced no dist/index.html" >&2
 	exit 1

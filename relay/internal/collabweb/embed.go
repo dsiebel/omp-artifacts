@@ -15,5 +15,10 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
+	meta, err := parseMetadata(sub)
+	if err != nil {
+		panic(err)
+	}
 	Assets = sub
+	Metadata = meta
 }

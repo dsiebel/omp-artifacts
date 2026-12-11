@@ -132,7 +132,11 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "omp-relay", "version": 1})
+	payload := map[string]any{"ok": true, "service": "omp-relay", "version": 1}
+	if collabweb.Metadata.Ref != "" {
+		payload["collabWeb"] = collabweb.Metadata
+	}
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func requestHeaders(next http.Handler) http.Handler {
