@@ -15,13 +15,18 @@ import (
 // Assets is the collab-web dist embedded by release builds, or nil.
 var Assets fs.FS
 
-// Hashed bundles keep their content hash in the name, so they can be cached
-// forever. Everything else (index.html, favicons, manifest) stays revalidated.
-var hashedBundle = regexp.MustCompile(`^/[a-z0-9]{8}\.[a-z0-9]+$`)
+// Content-hashed JS/CSS bundles keep their hash in the name, so they can be
+// cached forever. Images and other assets stay revalidated: stable-named files
+// such as manifest.webmanifest can also be eight lowercase characters and must
+// not be pinned for a year.
+var hashedBundle = regexp.MustCompile(`^/[a-z0-9]{8}\.(?:js|css)$`)
 
-// The page holds the room key and the decrypted transcript, so it must not run
-// foreign code. Upstream's analytics tag is stripped at build time; this policy
-// keeps the guarantee even if a future build reintroduces one.
+// The page holds the room key and the decrypted transcript, so it must not load
+// foreign code: external scripts and frames are blocked here, and the build
+// script rejects a page that references a non-relative script. Inline script
+// and style stay allowed for upstream's theme bootstrap and React style
+// attributes, so this policy complements the build check rather than replacing
+// it.
 const contentSecurityPolicy = "default-src 'none'; script-src 'self' 'unsafe-inline'; " +
 	"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
 	"font-src 'self' data:; connect-src 'self' ws: wss:; " +

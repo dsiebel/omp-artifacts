@@ -1,7 +1,7 @@
 # omp relay (Go)
 
 Standalone Go relay for omp collab, encrypted session shares, and the optional
-artifact add-on. Go 1.27 or newer. The relay does not run agents or decrypt room
+artifact add-on. Go 1.27.4 or newer. The relay does not run agents or decrypt room
 or document payloads.
 
 ## Run
@@ -114,11 +114,14 @@ for hosting the client separately or testing a local build. Plain `go build`
 without the tag serves an operator landing page at `/`; `/r`, `/s`, and `/a` are
 unaffected either way.
 
-The page carries the room key and the decrypted transcript, so the build fails if
-any external script remains in `index.html`, and the relay sends a strict
-`Content-Security-Policy` (`connect-src 'self' ws: wss:`) with the embedded client.
-Content-hashed bundles are cached immutably; `index.html` and stable-named assets
-are revalidated.
+The page carries the room key and the decrypted transcript. The build rejects any
+script `src` that is not same-origin relative, and the relay sends a
+`Content-Security-Policy` that blocks external script and frame loads
+(`script-src 'self' 'unsafe-inline'`, `connect-src 'self' ws: wss:`). Inline
+script and style stay allowed for upstream's theme bootstrap and React style
+attributes. Content-hashed JS/CSS bundles are cached immutably; `index.html` and
+stable-named assets are revalidated. Remote images referenced by a transcript are
+blocked by the same policy; `data:` and `blob:` images still render.
 
 ## Share contract
 
@@ -194,3 +197,6 @@ cd relay
 go test ./...
 go test -race ./...
 ```
+
+CI runs the unit tests and then repeats the release path on every pull request:
+`scripts/build-collab-web.sh`, `go test -tags relayweb ./...`, and a tagged build.

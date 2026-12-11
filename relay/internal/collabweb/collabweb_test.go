@@ -34,15 +34,21 @@ func TestHandlerServesIndexWithPolicy(t *testing.T) {
 
 func TestHandlerCachesHashedBundlesOnly(t *testing.T) {
 	assets := fstest.MapFS{
-		"index.html":  {Data: []byte("index")},
-		"a1b2c3d4.js": {Data: []byte("bundle")},
-		"favicon.ico": {Data: []byte("icon")},
+		"index.html":           {Data: []byte("index")},
+		"a1b2c3d4.js":          {Data: []byte("bundle")},
+		"a1b2c3d4.css":         {Data: []byte("styles")},
+		"a1b2c3d4.png":         {Data: []byte("image")},
+		"favicon.ico":          {Data: []byte("icon")},
+		"manifest.webmanifest": {Data: []byte("{}")},
 	}
 	handler := collabweb.Handler(assets)
 
 	cases := map[string]string{
-		"/a1b2c3d4.js": "public, max-age=31536000, immutable",
-		"/favicon.ico": "no-cache",
+		"/a1b2c3d4.js":          "public, max-age=31536000, immutable",
+		"/a1b2c3d4.css":         "public, max-age=31536000, immutable",
+		"/a1b2c3d4.png":         "no-cache",
+		"/favicon.ico":          "no-cache",
+		"/manifest.webmanifest": "no-cache",
 	}
 	for path, want := range cases {
 		recorder := httptest.NewRecorder()
