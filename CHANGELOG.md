@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.1.0](https://github.com/dsiebel/omp-artifacts/compare/v1.0.0...v1.1.0) (2026-12-11)
+
+
+### Features
+
+* **relay:** add delete, TTL, and version retention ([#10](https://github.com/dsiebel/omp-artifacts/issues/10)) ([516705d](https://github.com/dsiebel/omp-artifacts/commit/516705df3f096681d012d9f1999c7626c2767e0a)), closes [#6](https://github.com/dsiebel/omp-artifacts/issues/6)
+* **relay:** embed collab-web browser guest in release binaries ([#5](https://github.com/dsiebel/omp-artifacts/issues/5)) ([be45402](https://github.com/dsiebel/omp-artifacts/commit/be45402a8d10ad285e3a2eafb62fdcd5f0d37b10))
+* **relay:** expose storage usage and collab metrics ([#12](https://github.com/dsiebel/omp-artifacts/issues/12)) ([d720afa](https://github.com/dsiebel/omp-artifacts/commit/d720afa7be0f2bb2af0f2ff0bb17426267af1a20)), closes [#8](https://github.com/dsiebel/omp-artifacts/issues/8)
+
+
+### Bug Fixes
+
+* **relay:** render artifact note in browser viewer ([#11](https://github.com/dsiebel/omp-artifacts/issues/11)) ([e4aff35](https://github.com/dsiebel/omp-artifacts/commit/e4aff353a84db50b7a3bbe825e51dc240fff0ee6)), closes [#7](https://github.com/dsiebel/omp-artifacts/issues/7)
+
 ## [1.0.0](https://github.com/dsiebel/omp-artifacts/compare/v0.1.0...v1.0.0) (2026-12-11)
 
 
