@@ -15,7 +15,7 @@ Install from this repository. The `omp.extensions` manifest resolves
 `./src/index.ts`; there is no build step.
 
 ```sh
-omp plugin install 'ssh://git@git.home.dsiebel.de/OSS/omp-artifacts.git#v0.1.0'
+omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v0.1.0'
 ```
 
 Pin a tag or commit for reproducible hosts. `omp plugin upgrade omp-artifacts` only
