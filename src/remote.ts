@@ -67,30 +67,54 @@ export interface RemoteGetResult {
 	path: string;
 }
 
-export function configuredRemoteBase(): string {
-	const configured = process.env.OMP_ARTIFACTS_REMOTE_URL?.trim();
-	if (!configured) {
-		throw new Error("remote publishing requires OMP_ARTIFACTS_REMOTE_URL (for example https://relay.example.com/a)");
+function isLoopbackHost(hostname: string): boolean {
+	return ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
+}
+
+function assertRelayUrlShape(url: URL, source: string): void {
+	if (url.username || url.password || url.search || url.hash) {
+		throw new Error(`${source} cannot contain credentials, a query, or a fragment`);
 	}
+}
+
+/** Validate an explicit artifact relay base (…/a) and normalize its trailing slash. */
+export function remoteBaseFromUrl(configured: string, source = "OMP_ARTIFACTS_REMOTE_URL"): string {
 	let url: URL;
 	try {
 		url = new URL(configured);
 	} catch {
-		throw new Error("OMP_ARTIFACTS_REMOTE_URL must be an absolute HTTPS URL ending in /a");
+		throw new Error(`${source} must be an absolute HTTPS URL ending in /a`);
 	}
-	if (url.username || url.password || url.search || url.hash) {
-		throw new Error("OMP_ARTIFACTS_REMOTE_URL cannot contain credentials, a query, or a fragment");
-	}
-	const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase());
-	if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
-		throw new Error("OMP_ARTIFACTS_REMOTE_URL must use HTTPS (HTTP is allowed for loopback development)");
+	assertRelayUrlShape(url, source);
+	if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) {
+		throw new Error(`${source} must use HTTPS (HTTP is allowed for loopback development)`);
 	}
 	const path = url.pathname.replace(/\/+$/, "") || "/a";
 	if (path !== "/a") {
-		throw new Error("OMP_ARTIFACTS_REMOTE_URL must point at the relay /a endpoint");
+		throw new Error(`${source} must point at the relay /a endpoint`);
 	}
 	return `${url.origin}/a`;
 }
+
+/**
+ * Map the relay omp already configures for /share (`…/s`) or /collab (`wss://host`)
+ * to the artifact endpoint on the same origin; /a is a fixed root route of the relay.
+ */
+export function artifactBaseFromRelayUrl(configured: string, source: string): string {
+	let url: URL;
+	try {
+		url = new URL(configured);
+	} catch {
+		throw new Error(`${source} must be an absolute URL`);
+	}
+	assertRelayUrlShape(url, source);
+	const protocol = url.protocol === "wss:" ? "https:" : url.protocol === "ws:" ? "http:" : url.protocol;
+	if (protocol !== "https:" && !(protocol === "http:" && isLoopbackHost(url.hostname))) {
+		throw new Error(`${source} must use HTTPS or wss:// (HTTP/ws:// is allowed for loopback development)`);
+	}
+	return `${protocol}//${url.host}/a`;
+}
+
 
 export function remoteViewerURL(base: string, id: string, key: string): string {
 	return `${base}/${id}#${key}`;
