@@ -37,7 +37,19 @@ type Config struct {
 type Server struct {
 	httpServer *http.Server
 	hub        *collab.Hub
+	store      *blobstore.Store
 	config     Config
+}
+
+// Stats is a point-in-time snapshot of relay capacity and usage.
+type Stats struct {
+	Storage blobstore.Stats `json:"storage"`
+	Collab  collab.Stats    `json:"collab"`
+}
+
+// Stats reports storage usage and live collab occupancy.
+func (s *Server) Stats() Stats {
+	return Stats{Storage: s.store.Stats(), Collab: s.hub.Stats()}
 }
 
 func New(config Config) (*Server, error) {
@@ -93,15 +105,9 @@ func New(config Config) (*Server, error) {
 	}
 	hub := collab.New(collab.Config{MaxRooms: config.MaxRooms, MaxGuests: config.MaxGuests, OriginPatterns: config.AllowedOrigins})
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", healthz)
-	mux.Handle("GET /r/{roomID}", hub)
-	share.NewHandler(store, config.ShareMaxBytes).Register(mux)
-	if config.EnableArtifacts {
-		artifact.NewHandler(store, config.ArtifactMaxBytes).Register(mux)
-	}
-	mux.Handle("/", webHandler(config.WebRoot))
-	return &Server{
+	service := &Server{
 		hub:    hub,
+		store:  store,
 		config: config,
 		httpServer: &http.Server{
 			Addr:              config.ListenAddr,
@@ -110,7 +116,16 @@ func New(config Config) (*Server, error) {
 			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    64 << 10,
 		},
-	}, nil
+	}
+	mux.HandleFunc("GET /healthz", service.healthz)
+	mux.HandleFunc("GET /metrics", service.metrics)
+	mux.Handle("GET /r/{roomID}", hub)
+	share.NewHandler(store, config.ShareMaxBytes).Register(mux)
+	if config.EnableArtifacts {
+		artifact.NewHandler(store, config.ArtifactMaxBytes).Register(mux)
+	}
+	mux.Handle("/", webHandler(config.WebRoot))
+	return service, nil
 }
 func (s *Server) Handler() http.Handler { return s.httpServer.Handler }
 
@@ -128,15 +143,49 @@ func (s *Server) Shutdown() {
 	_ = s.httpServer.Shutdown(ctx)
 }
 
-func healthz(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	payload := map[string]any{"ok": true, "service": "omp-relay", "version": 1}
+	stats := s.Stats()
+	payload := map[string]any{
+		"ok":      true,
+		"service": "omp-relay",
+		"version": 1,
+		"storage": stats.Storage,
+		"collab":  stats.Collab,
+	}
 	if collabweb.Metadata.Ref != "" {
 		payload["collabWeb"] = collabweb.Metadata
 	}
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// metrics exposes storage and collab gauges in Prometheus text exposition
+// format without pulling in a client library.
+func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
+	stats := s.Stats()
+	gauges := []struct {
+		name  string
+		help  string
+		value int64
+	}{
+		{"relay_storage_used_bytes", "Stored ciphertext bytes across shares and artifacts.", stats.Storage.UsedBytes},
+		{"relay_storage_max_bytes", "Configured maximum total stored ciphertext bytes.", stats.Storage.MaxBytes},
+		{"relay_storage_objects", "Stored blobs across shares and artifacts.", stats.Storage.ObjectCount},
+		{"relay_storage_max_objects", "Configured maximum stored blobs.", stats.Storage.MaxObjects},
+		{"relay_collab_rooms", "Active collab rooms.", int64(stats.Collab.Rooms)},
+		{"relay_collab_max_rooms", "Configured maximum simultaneous collab rooms.", int64(stats.Collab.MaxRooms)},
+		{"relay_collab_peers", "Connected collab peers, hosts included.", int64(stats.Collab.Peers)},
+		{"relay_collab_max_guests", "Configured maximum guests per collab room.", int64(stats.Collab.MaxGuests)},
+	}
+	var body strings.Builder
+	for _, gauge := range gauges {
+		fmt.Fprintf(&body, "# HELP %s %s\n# TYPE %s gauge\n%s %d\n", gauge.name, gauge.help, gauge.name, gauge.name, gauge.value)
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(body.String()))
 }
 
 func requestHeaders(next http.Handler) http.Handler {

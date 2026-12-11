@@ -82,6 +82,14 @@ type peer struct {
 	closing     bool
 }
 
+// Stats is a snapshot of live room occupancy and configured limits.
+type Stats struct {
+	Rooms     int `json:"rooms"`
+	Peers     int `json:"peers"`
+	MaxRooms  int `json:"maxRooms"`
+	MaxGuests int `json:"maxGuests"`
+}
+
 func New(config Config) *Hub {
 	if config.MaxRooms <= 0 {
 		config.MaxRooms = 1024
@@ -293,6 +301,25 @@ func (h *Hub) routeGuest(p *peer, message []byte) {
 	h.mu.RUnlock()
 	if host != nil {
 		host.sendBinary(frame)
+	}
+}
+
+// Stats returns live room and peer counts plus the configured limits.
+func (h *Hub) Stats() Stats {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	peers := 0
+	for _, r := range h.rooms {
+		peers += len(r.guests)
+		if r.host != nil {
+			peers++
+		}
+	}
+	return Stats{
+		Rooms:     len(h.rooms),
+		Peers:     peers,
+		MaxRooms:  h.config.MaxRooms,
+		MaxGuests: h.config.MaxGuests,
 	}
 }
 

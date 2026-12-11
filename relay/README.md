@@ -46,7 +46,8 @@ for multiple origins).
 
 | Route | Behavior |
 |---|---|
-| `GET /healthz` | JSON liveness response |
+| `GET /healthz` | JSON liveness response with storage usage and collab capacity |
+| `GET /metrics` | Prometheus text gauges for storage usage and collab occupancy |
 | `GET /r/<roomId>?role=host\|guest` | Collab WebSocket relay; opaque encrypted frames only |
 | `POST /s` | Store an AES-256-GCM share blob; raw body, `application/octet-stream`; returns `{"id":"…"}` |
 | `GET /s/<id>` | Client-side share viewer; key stays in URL fragment |
@@ -64,6 +65,41 @@ Endpoint namespaces and disk storage are separate: session shares live under
 `<data-dir>/share`, artifacts under `<data-dir>/artifacts`, and collab rooms exist
 only in memory. `--disable-artifacts` disables `/a` without disabling collab or
 `/share`.
+
+## Observability
+
+`/healthz` keeps its `ok`, `service`, and `version` fields and adds live capacity
+snapshots, so an orchestrator probe also shows whether the relay is close to its
+quota:
+
+```json
+{
+  "ok": true,
+  "service": "omp-relay",
+  "version": 1,
+  "storage": {"usedBytes": 1234, "maxBytes": 5368709120, "objectCount": 2, "maxObjects": 100000},
+  "collab": {"rooms": 1, "peers": 3, "maxRooms": 1024, "maxGuests": 256}
+}
+```
+
+Storage counters come from the in-memory accounting the writer path already
+enforces, so they include a restart's recounted state and never trigger a disk
+walk. `/metrics` exposes the same values in Prometheus text format:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `relay_storage_used_bytes` | gauge | Stored ciphertext bytes across `/s` and `/a` |
+| `relay_storage_max_bytes` | gauge | Configured total ciphertext limit |
+| `relay_storage_objects` | gauge | Stored blobs across `/s` and `/a` |
+| `relay_storage_max_objects` | gauge | Configured blob count limit |
+| `relay_collab_rooms` | gauge | Active collab rooms |
+| `relay_collab_max_rooms` | gauge | Configured simultaneous room limit |
+| `relay_collab_peers` | gauge | Connected peers, hosts included |
+| `relay_collab_max_guests` | gauge | Configured guests per room limit |
+
+The relay also logs `relay status: storage used/total bytes (N%), used/total
+objects; collab rooms/total rooms, peers` at startup and every five minutes, so a
+nearly-full relay is visible in plain logs without a metrics backend.
 
 ## Collab protocol
 

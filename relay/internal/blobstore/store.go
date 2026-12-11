@@ -59,6 +59,14 @@ type Store struct {
 	mu          sync.Mutex
 }
 
+// Stats is a snapshot of aggregate storage usage and configured limits.
+type Stats struct {
+	UsedBytes   int64 `json:"usedBytes"`
+	MaxBytes    int64 `json:"maxBytes"`
+	ObjectCount int64 `json:"objectCount"`
+	MaxObjects  int64 `json:"maxObjects"`
+}
+
 func New(root string, maxBytes, maxObjects int64) (*Store, error) {
 	if maxBytes <= 0 || maxObjects <= 0 {
 		return nil, errors.New("storage limits must be positive")
@@ -106,6 +114,18 @@ func ensurePrivateDirectory(path string) error {
 }
 
 func (s *Store) Root() string { return s.root }
+
+// Stats returns the current aggregate usage without walking the disk.
+func (s *Store) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Stats{
+		UsedBytes:   s.usedBytes,
+		MaxBytes:    s.maxBytes,
+		ObjectCount: s.objectCount,
+		MaxObjects:  s.maxObjects,
+	}
+}
 
 func (s *Store) PutShare(data []byte) (string, error) {
 	for range 3 {
