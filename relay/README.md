@@ -96,10 +96,6 @@ walk. `/metrics` exposes the same values in Prometheus text format:
 | `relay_collab_peers` | gauge | Connected peers, hosts included |
 | `relay_collab_max_guests` | gauge | Configured guests per room limit |
 
-The relay also logs `relay status: storage used/total bytes (N%), used/total
-objects; collab rooms/total rooms, peers` at startup and every five minutes, so a
-nearly-full relay is visible in plain logs without a metrics backend.
-
 ## Collab protocol
 
 The relay follows the [upstream collab relay contract](https://github.com/can1357/oh-my-pi/blob/main/docs/collab.md)

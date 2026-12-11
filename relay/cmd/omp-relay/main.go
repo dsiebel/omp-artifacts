@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"omp-artifacts-extension/relay/internal/server"
 )
@@ -70,37 +69,14 @@ func main() {
 	}
 	log.Printf("omp relay listening on %s; data directory %s", *listen, expandHome(*dataDir, home))
 	log.Printf("endpoints: /r/<roomId>?role=host|guest, POST|GET /s[/<id>], POST|GET /a[/<id>]")
-	logStatus(relay.Stats())
-	statusTicker := time.NewTicker(statusLogInterval)
-	defer statusTicker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			relay.Shutdown()
-			return
-		case err := <-serveErr:
-			if !errors.Is(err, http.ErrServerClosed) {
-				log.Fatalf("relay server: %v", err)
-			}
-			return
-		case <-statusTicker.C:
-			logStatus(relay.Stats())
+	select {
+	case <-ctx.Done():
+		relay.Shutdown()
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("relay server: %v", err)
 		}
 	}
-}
-
-// statusLogInterval controls how often the relay logs storage and collab usage.
-const statusLogInterval = 5 * time.Minute
-
-func logStatus(stats server.Stats) {
-	storagePercent := 0.0
-	if stats.Storage.MaxBytes > 0 {
-		storagePercent = 100 * float64(stats.Storage.UsedBytes) / float64(stats.Storage.MaxBytes)
-	}
-	log.Printf("relay status: storage %d/%d bytes (%.1f%%), %d/%d objects; collab %d/%d rooms, %d peers",
-		stats.Storage.UsedBytes, stats.Storage.MaxBytes, storagePercent,
-		stats.Storage.ObjectCount, stats.Storage.MaxObjects,
-		stats.Collab.Rooms, stats.Collab.MaxRooms, stats.Collab.Peers)
 }
 
 func envOr(key, fallback string) string {
