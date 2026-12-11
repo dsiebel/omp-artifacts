@@ -352,6 +352,11 @@ func TestUnsafeRelayConfigurationRejected(t *testing.T) {
 func newTestServer(t *testing.T, config relayserver.Config) *httptest.Server {
 	t.Helper()
 	config.DataDir = t.TempDir()
+	// The relay only accepts owner-only storage roots, and Go 1.27's
+	// t.TempDir creates 0777&umask.
+	if err := os.Chmod(config.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if config.ShareMaxBytes == 0 {
 		config.ShareMaxBytes = 1 << 20
 	}

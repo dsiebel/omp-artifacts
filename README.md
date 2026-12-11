@@ -139,7 +139,7 @@ specific directory after the smoke check if desired.
 `relay/` contains the standalone Go relay. It separates live collab rooms (`/r`),
 encrypted session shares (`/s`), and the optional encrypted artifact add-on (`/a`).
 Run instructions, wire behavior, storage/configuration limits, and the artifact upload
-contract are in [`relay/README.md`](relay/README.md). Build and test with Go 1.24+:
+contract are in [`relay/README.md`](relay/README.md). Build and test with Go 1.27+:
 
 ```sh
 cd relay

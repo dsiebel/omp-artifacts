@@ -1,7 +1,7 @@
 # omp relay (Go)
 
 Standalone Go relay for omp collab, encrypted session shares, and the optional
-artifact add-on. Go 1.24 or newer. The relay does not run agents or decrypt room
+artifact add-on. Go 1.27 or newer. The relay does not run agents or decrypt room
 or document payloads.
 
 ## Run
