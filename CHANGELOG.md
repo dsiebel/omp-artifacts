@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/dsiebel/omp-artifacts/compare/v1.1.0...v1.2.0) (2026-12-11)
+
+
+### Features
+
+* reuse the configured omp relay for remote artifacts ([#13](https://github.com/dsiebel/omp-artifacts/issues/13)) ([4b9c7ec](https://github.com/dsiebel/omp-artifacts/commit/4b9c7ec72fa3ff4be2b00c9317c123632e94d643))
+
 ## [1.1.0](https://github.com/dsiebel/omp-artifacts/compare/v1.0.0...v1.1.0) (2026-12-11)
 
 
