@@ -10,7 +10,7 @@ import (
 )
 
 func TestShareAndArtifactNamespacesAndVersions(t *testing.T) {
-	store, err := New(t.TempDir(), 1<<20, 20)
+	store, err := New(privateTempDir(t), 1<<20, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestShareAndArtifactNamespacesAndVersions(t *testing.T) {
 }
 
 func TestGlobalArtifactListPaginationAndRestart(t *testing.T) {
-	root := t.TempDir()
+	root := privateTempDir(t)
 	store, err := New(root, 1<<20, 20)
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +115,7 @@ func TestGlobalArtifactListPaginationAndRestart(t *testing.T) {
 }
 
 func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
-	root := t.TempDir()
+	root := privateTempDir(t)
 	store, err := New(root, 10, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
 }
 
 func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
-	store, err := New(t.TempDir(), 100, 10)
+	store, err := New(privateTempDir(t), 100, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
 	if _, err := store.GetArtifact("../etc"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("unsafe artifact id error = %v, want ErrInvalid", err)
 	}
-	root := t.TempDir()
+	root := privateTempDir(t)
 	if err := os.MkdirAll(filepath.Join(root, "share"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -205,4 +205,16 @@ func mustID(t *testing.T, store *Store) string {
 	}
 	t.Fatal("no artifact id found")
 	return ""
+}
+
+// privateTempDir mirrors the owner-only data root the relay requires. Go 1.27
+// creates t.TempDir subdirectories with mode 0777&umask, which is 0755 under
+// the usual umask; production roots are created 0700.
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

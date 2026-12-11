@@ -1,0 +1,90 @@
+name: collab-web drift
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: collab-web-drift
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # The embedded browser guest speaks one collab wire protocol, and a host
+      # rejects guests on another. Open a ref-bump PR only when that protocol
+      # changes, so relay releases do not silently lag breaking upstream work.
+      - name: Compare pinned protocol with the latest oh-my-pi release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          ref_file=relay/collab-web.ref
+          pinned=$(sed -n 's/^\([0-9a-f]\{40\}\)$/\1/p' "$ref_file" | head -n 1)
+          [ -n "$pinned" ] || { echo "no pinned ref in $ref_file" >&2; exit 1; }
+
+          tag=$(gh api repos/can1357/oh-my-pi/releases/latest --jq .tag_name)
+          sha=$(gh api "repos/can1357/oh-my-pi/commits/$tag" --jq .sha)
+
+          proto_at() {
+            curl -fsSL "https://raw.githubusercontent.com/can1357/oh-my-pi/$1/packages/wire/src/index.ts" \
+              | sed -n 's/^export const COLLAB_PROTO = \([0-9][0-9]*\);$/\1/p' | head -n 1
+          }
+          pinned_proto=$(proto_at "$pinned")
+          latest_proto=$(proto_at "$sha")
+          [ -n "$pinned_proto" ] || { echo "cannot read COLLAB_PROTO at $pinned" >&2; exit 1; }
+          [ -n "$latest_proto" ] || { echo "cannot read COLLAB_PROTO at $sha" >&2; exit 1; }
+
+          echo "pinned $pinned speaks v$pinned_proto; latest $tag ($sha) speaks v$latest_proto"
+          if [ "$pinned_proto" = "$latest_proto" ]; then
+            echo "no protocol drift"
+            exit 0
+          fi
+          if [ "$latest_proto" -le "$pinned_proto" ]; then
+            echo "pinned ref is ahead of the latest stable release; not downgrading"
+            exit 0
+          fi
+
+          {
+            echo "# oh-my-pi ref whose packages/collab-web is built into omp-relay releases."
+            echo "# Keep it in step with the omp CLI version operators run: the browser guest"
+            echo "# speaks the same collab wire protocol as the host."
+            echo "# $tag"
+            echo "$sha"
+          } >"$ref_file"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c bump-collab-web
+          git add "$ref_file"
+          git commit -m "fix(relay): bump collab-web to $tag for protocol v$latest_proto"
+          git push --force origin bump-collab-web
+
+          cat >pr-body.md <<EOF
+          The embedded browser guest is pinned to \`$pinned\`, which speaks COLLAB_PROTO v$pinned_proto.
+          oh-my-pi \`$tag\` (\`$sha\`) speaks v$latest_proto, and a host rejects guests on a different protocol.
+
+          This updates \`relay/collab-web.ref\` to the latest stable release. CI rebuilds and exercises
+          the embedded client; release the relay after merging so browser guests can join hosts on v$latest_proto.
+          EOF
+
+          number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head bump-collab-web --state open --json number --jq '.[0].number // empty')
+          title="fix(relay): bump collab-web to $tag for protocol v$latest_proto"
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file pr-body.md
+            echo "updated PR #$number"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head bump-collab-web \
+              --title "$title" --body-file pr-body.md
+          fi

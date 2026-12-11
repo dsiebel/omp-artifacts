@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"omp-artifacts-extension/relay/internal/collabweb"
 	relayserver "omp-artifacts-extension/relay/internal/server"
 )
 
@@ -27,6 +28,17 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK || health["service"] != "omp-relay" {
 		t.Fatalf("healthz status=%d body=%v", response.StatusCode, health)
+	}
+	if collabweb.Assets == nil {
+		if _, ok := health["collabWeb"]; ok {
+			t.Fatalf("healthz reported collabWeb without an embedded client: %v", health)
+		}
+	} else {
+		meta, ok := health["collabWeb"].(map[string]any)
+		proto, protoOK := meta["proto"].(float64)
+		if !ok || !protoOK || meta["ref"] == "" || proto < 1 {
+			t.Fatalf("healthz collabWeb = %v, want ref and proto", health["collabWeb"])
+		}
 	}
 	invalidRole, err := http.Get(s.URL + "/r/relay_room_12345?role=unknown")
 	if err != nil {
@@ -250,11 +262,18 @@ func TestConfiguredCollabWebRootServed(t *testing.T) {
 	}
 }
 
-func TestDefaultLandingAndCollabRoute(t *testing.T) {
+func TestDefaultRootAndCollabRoute(t *testing.T) {
 	s := newTestServer(t, relayserver.Config{EnableArtifacts: true})
-	landing, status := getBytes(t, s.URL+"/")
-	if status != http.StatusOK || !bytes.Contains(landing, []byte("--web-root")) {
-		t.Fatalf("default root landing status=%d", status)
+	root, status := getBytes(t, s.URL+"/")
+	if status != http.StatusOK {
+		t.Fatalf("default root status=%d", status)
+	}
+	if collabweb.Assets == nil {
+		if !bytes.Contains(root, []byte("--web-root")) {
+			t.Fatalf("default landing page missing --web-root guidance: %q", root)
+		}
+	} else if !bytes.Contains(root, []byte(`id="root"`)) {
+		t.Fatalf("embedded collab-web client not served at /: %q", root)
 	}
 	response, err := http.Get(s.URL + "/r/relay_room_12345?role=invalid")
 	if err != nil {
@@ -344,6 +363,11 @@ func TestUnsafeRelayConfigurationRejected(t *testing.T) {
 func newTestServer(t *testing.T, config relayserver.Config) *httptest.Server {
 	t.Helper()
 	config.DataDir = t.TempDir()
+	// The relay only accepts owner-only storage roots, and Go 1.27's
+	// t.TempDir creates 0777&umask.
+	if err := os.Chmod(config.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if config.ShareMaxBytes == 0 {
 		config.ShareMaxBytes = 1 << 20
 	}

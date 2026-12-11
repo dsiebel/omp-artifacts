@@ -121,29 +121,52 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		OriginPatterns:  h.config.OriginPatterns,
-		CompressionMode: websocket.CompressionDisabled,
-	})
-	if err != nil {
-		return
-	}
-	conn.SetReadLimit(h.config.MaxFrameBytes)
 	p := &peer{
-		conn: conn, hub: h, roomID: roomID, role: peerRole,
+		hub: h, roomID: roomID, role: peerRole,
 		out: make(chan outbound, defaultQueueFrames), done: make(chan struct{}),
 	}
-	go p.writeLoop()
-	go p.pingLoop()
+	accept := func() (*websocket.Conn, error) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			OriginPatterns:  h.config.OriginPatterns,
+			CompressionMode: websocket.CompressionDisabled,
+		})
+		if err == nil {
+			conn.SetReadLimit(h.config.MaxFrameBytes)
+		}
+		return conn, err
+	}
 
+	// Reserve a host room before writing the upgrade response. A guest that
+	// dials as soon as the host's dial returns would otherwise race room
+	// registration and be told the room is missing.
+	reserved := false
 	if peerRole == hostRole {
-		code, reason := h.attachHost(p)
-		if code != 0 {
+		if code, reason := h.reserveHost(p); code != 0 {
+			conn, err := accept()
+			if err != nil {
+				return
+			}
+			p.conn = conn
+			go p.writeLoop()
 			p.finish(nil, code, reason)
 			<-p.done
 			return
 		}
-	} else {
+		reserved = true
+	}
+
+	conn, err := accept()
+	if err != nil {
+		if reserved {
+			h.detach(p)
+		}
+		return
+	}
+	p.conn = conn
+	go p.writeLoop()
+	go p.pingLoop()
+
+	if peerRole == guestRole {
 		code, reason := h.attachGuest(p)
 		if code != 0 {
 			p.finish(nil, code, reason)
@@ -157,7 +180,9 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.abort()
 }
 
-func (h *Hub) attachHost(p *peer) (websocket.StatusCode, string) {
+// reserveHost registers the room before the WebSocket upgrade completes so a
+// guest dialing immediately after the host sees the room.
+func (h *Hub) reserveHost(p *peer) (websocket.StatusCode, string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, exists := h.rooms[p.roomID]; exists {
@@ -433,6 +458,8 @@ func (p *peer) finish(finalText []byte, code websocket.StatusCode, reason string
 func (p *peer) abort() {
 	p.once.Do(func() {
 		close(p.done)
-		_ = p.conn.CloseNow()
+		if p.conn != nil {
+			_ = p.conn.CloseNow()
+		}
 	})
 }

@@ -1,0 +1,5 @@
+# oh-my-pi ref whose packages/collab-web is built into omp-relay releases.
+# Keep it in step with the omp CLI version operators run: the browser guest
+# speaks the same collab wire protocol as the host.
+# v19.5.0
+e72481be4275d2151a5fff7580d8d7eaf5b0cdec

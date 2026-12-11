@@ -50,6 +50,13 @@ jobs:
           go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
 
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+
+      - name: Build collab-web browser guest
+        run: relay/scripts/build-collab-web.sh
+
       - name: Build and publish relay binaries
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:

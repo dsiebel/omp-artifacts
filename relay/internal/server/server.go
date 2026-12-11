@@ -14,6 +14,7 @@ import (
 	"omp-artifacts-extension/relay/internal/artifact"
 	"omp-artifacts-extension/relay/internal/blobstore"
 	"omp-artifacts-extension/relay/internal/collab"
+	"omp-artifacts-extension/relay/internal/collabweb"
 	"omp-artifacts-extension/relay/internal/share"
 )
 
@@ -131,7 +132,11 @@ func healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "omp-relay", "version": 1})
+	payload := map[string]any{"ok": true, "service": "omp-relay", "version": 1}
+	if collabweb.Metadata.Ref != "" {
+		payload["collabWeb"] = collabweb.Metadata
+	}
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func requestHeaders(next http.Handler) http.Handler {
@@ -146,6 +151,9 @@ func webHandler(root string) http.Handler {
 	if root != "" {
 		return http.FileServer(http.Dir(root))
 	}
+	if collabweb.Assets != nil {
+		return collabweb.Handler(collabweb.Assets)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -153,6 +161,6 @@ func webHandler(root string) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>omp relay</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:48rem;margin:4rem auto;padding:0 1rem}code{background:#eee;padding:.1rem .3rem}</style></head><body><h1>omp relay is running</h1><p>Collab WebSocket, session sharing, and the optional artifact API are available.</p><p>To enable the browser collab guest, build <code>packages/collab-web</code> with <code>bun run build</code> and restart with <code>--web-root path/to/dist</code>.</p><p>CLI clients can connect directly to <code>/r/&lt;roomId&gt;?role=host|guest</code>.</p></body></html>`))
+		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>omp relay</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:48rem;margin:4rem auto;padding:0 1rem}code{background:#eee;padding:.1rem .3rem}</style></head><body><h1>omp relay is running</h1><p>Collab WebSocket, session sharing, and the optional artifact API are available.</p><p>This binary was built without the browser collab guest. Use a release binary, run <code>relay/scripts/build-collab-web.sh</code> and rebuild with <code>-tags relayweb</code>, or point <code>--web-root</code> at a built <code>packages/collab-web/dist</code>.</p><p>CLI clients can connect directly to <code>/r/&lt;roomId&gt;?role=host|guest</code>.</p></body></html>`))
 	})
 }

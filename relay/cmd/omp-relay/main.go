@@ -27,7 +27,7 @@ func main() {
 	}
 	listen := flag.String("listen", envOr("OMP_RELAY_LISTEN", ":7475"), "HTTP/WebSocket listen address")
 	dataDir := flag.String("data-dir", defaultData, "persistent share/artifact storage directory")
-	webRoot := flag.String("web-root", os.Getenv("OMP_RELAY_WEB_ROOT"), "collab-web static dist directory (optional)")
+	webRoot := flag.String("web-root", os.Getenv("OMP_RELAY_WEB_ROOT"), "collab-web static dist directory (overrides the embedded browser client)")
 	tlsCert := flag.String("tls-cert", os.Getenv("OMP_RELAY_TLS_CERT"), "TLS certificate file; use with --tls-key")
 	tlsKey := flag.String("tls-key", os.Getenv("OMP_RELAY_TLS_KEY"), "TLS private key file; use with --tls-cert")
 	shareMax := flag.Int64("share-max-bytes", envInt64("OMP_RELAY_SHARE_MAX_BYTES", 1_000_000), "maximum encrypted session share size")
