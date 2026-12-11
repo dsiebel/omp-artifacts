@@ -7,12 +7,19 @@ or document payloads.
 ## Run
 
 Prebuilt binaries for Linux, macOS, and Windows (`amd64`, `arm64`) are attached
-to each [release](https://github.com/dsiebel/omp-artifacts/releases). To build
-from source:
+to each [release](https://github.com/dsiebel/omp-artifacts/releases). They embed
+the browser collab guest, so `GET /` works without extra files or flags.
+
+To build from source, run the relay directly (the operator landing page is served
+at `/`) or build the browser guest first:
 
 ```sh
 cd relay
 go run ./cmd/omp-relay
+
+# or, with the embedded browser guest
+scripts/build-collab-web.sh
+go run -tags relayweb ./cmd/omp-relay
 ```
 
 Defaults: listen on `:7475`; persist encrypted data under `~/.omp/relay`; cap
@@ -51,7 +58,7 @@ for multiple origins).
 | `GET /a/<id>/v/<n>` | Client-side artifact viewer for a version |
 | `GET /a/<id>/meta` | Public artifact manifest (title/kind/size/version metadata) |
 | `GET /a/<id>/raw`, `/a/<id>/v/<n>/raw` | Encrypted artifact bytes |
-| `GET /` | Configured collab-web build, or an operator landing page when no build is configured |
+| `GET /` | Embedded collab-web browser guest; `--web-root` overrides it, and source builds without it serve an operator landing page |
 
 Endpoint namespaces and disk storage are separate: session shares live under
 `<data-dir>/share`, artifacts under `<data-dir>/artifacts`, and collab rooms exist
@@ -81,16 +88,37 @@ the host disconnects or the relay stops.
 
 ### Browser guest
 
-The `/` route serves the built static collab-web client when `--web-root` points
-to its `dist` directory. Build that client from the omp source checkout with
-`bun run build` in `packages/collab-web`, then start the Go relay with, for example:
+The `/` route serves the collab-web guest from
+[oh-my-pi](https://github.com/can1357/oh-my-pi/tree/main/packages/collab-web).
+Release binaries embed it: no second repository, bun toolchain, mounted volume, or
+`--web-root` is needed at deploy time.
+
+The client is built by `relay/scripts/build-collab-web.sh`, which fetches the
+oh-my-pi commit pinned in [`collab-web.ref`](collab-web.ref), installs the
+workspace, strips the upstream analytics tag, and writes `dist/` where the
+`relayweb` build tag embeds it. Release automation runs the script before
+goreleaser; locally:
 
 ```sh
-./omp-relay --web-root /path/to/oh-my-pi/packages/collab-web/dist
+cd relay
+scripts/build-collab-web.sh
+go build -tags relayweb -o omp-relay ./cmd/omp-relay
 ```
 
-Without `--web-root`, `/` is an operator page; CLI `/join` and TUI clients still
-use the WebSocket relay.
+Keep the pinned ref in step with the omp CLI version operators run: the browser
+guest and the host speak the same collab wire protocol. To bump it, change the
+commit in `collab-web.ref` and rebuild.
+
+`--web-root` still overrides the embedded client with any static `dist` directory,
+for hosting the client separately or testing a local build. Plain `go build`
+without the tag serves an operator landing page at `/`; `/r`, `/s`, and `/a` are
+unaffected either way.
+
+The page carries the room key and the decrypted transcript, so the build fails if
+any external script remains in `index.html`, and the relay sends a strict
+`Content-Security-Policy` (`connect-src 'self' ws: wss:`) with the embedded client.
+Content-hashed bundles are cached immutably; `index.html` and stable-named assets
+are revalidated.
 
 ## Share contract
 
@@ -142,7 +170,7 @@ iframe.
 |---|---|---|
 | `--listen` | `OMP_RELAY_LISTEN` | `:7475` |
 | `--data-dir` | `OMP_RELAY_DATA_DIR` | `~/.omp/relay` |
-| `--web-root` | `OMP_RELAY_WEB_ROOT` | unset |
+| `--web-root` | `OMP_RELAY_WEB_ROOT` | unset (embedded client) |
 | `--tls-cert`, `--tls-key` | `OMP_RELAY_TLS_CERT`, `OMP_RELAY_TLS_KEY` | unset |
 | `--share-max-bytes` | `OMP_RELAY_SHARE_MAX_BYTES` | `1000000` |
 | `--artifact-max-bytes` | `OMP_RELAY_ARTIFACT_MAX_BYTES` | `33554432` |

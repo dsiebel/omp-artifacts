@@ -147,6 +147,8 @@ go test ./...
 go run ./cmd/omp-relay
 ```
 
-The browser collab guest app is served from a static `collab-web/dist` supplied via
-`--web-root`; without it, the relay serves an operator landing page and TUI clients
-can still connect directly.
+The browser collab guest client is embedded in release binaries, so `GET /` serves
+the join page with no extra files or flags. Source builds can embed it with
+`relay/scripts/build-collab-web.sh` plus `go build -tags relayweb`; otherwise `/`
+shows an operator landing page. `--web-root` overrides the embedded client with a
+static `collab-web/dist`.

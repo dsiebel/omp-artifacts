@@ -18,6 +18,7 @@ builds:
       - arm64
     flags:
       - -trimpath
+      - -tags=relayweb
     ldflags:
       - -s -w
     mod_timestamp: "{{ .CommitTimestamp }}"

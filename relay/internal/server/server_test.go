@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"omp-artifacts-extension/relay/internal/collabweb"
 	relayserver "omp-artifacts-extension/relay/internal/server"
 )
 
@@ -250,11 +251,18 @@ func TestConfiguredCollabWebRootServed(t *testing.T) {
 	}
 }
 
-func TestDefaultLandingAndCollabRoute(t *testing.T) {
+func TestDefaultRootAndCollabRoute(t *testing.T) {
 	s := newTestServer(t, relayserver.Config{EnableArtifacts: true})
-	landing, status := getBytes(t, s.URL+"/")
-	if status != http.StatusOK || !bytes.Contains(landing, []byte("--web-root")) {
-		t.Fatalf("default root landing status=%d", status)
+	root, status := getBytes(t, s.URL+"/")
+	if status != http.StatusOK {
+		t.Fatalf("default root status=%d", status)
+	}
+	if collabweb.Assets == nil {
+		if !bytes.Contains(root, []byte("--web-root")) {
+			t.Fatalf("default landing page missing --web-root guidance: %q", root)
+		}
+	} else if !bytes.Contains(root, []byte(`id="root"`)) {
+		t.Fatalf("embedded collab-web client not served at /: %q", root)
 	}
 	response, err := http.Get(s.URL + "/r/relay_room_12345?role=invalid")
 	if err != nil {
