@@ -46,7 +46,8 @@ for multiple origins).
 
 | Route | Behavior |
 |---|---|
-| `GET /healthz` | JSON liveness response with storage usage and collab capacity |
+| `GET /healthz` | JSON liveness response |
+| `GET /status` | JSON storage usage and collab occupancy |
 | `GET /metrics` | Prometheus text gauges for storage usage and collab occupancy |
 | `GET /r/<roomId>?role=host\|guest` | Collab WebSocket relay; opaque encrypted frames only |
 | `POST /s` | Store an AES-256-GCM share blob; raw body, `application/octet-stream`; returns `{"id":"…"}` |
@@ -68,15 +69,13 @@ only in memory. `--disable-artifacts` disables `/a` without disabling collab or
 
 ## Observability
 
-`/healthz` keeps its `ok`, `service`, and `version` fields and adds live capacity
-snapshots, so an orchestrator probe also shows whether the relay is close to its
-quota:
+`/healthz` reports only application health: `ok`, `service`, and `version`, plus
+the embedded `collabWeb` build metadata. Capacity has its own endpoint so a quota
+probe never changes the liveness contract. `GET /status` returns the live
+snapshot:
 
 ```json
 {
-  "ok": true,
-  "service": "omp-relay",
-  "version": 1,
   "storage": {"usedBytes": 1234, "maxBytes": 5368709120, "objectCount": 2, "maxObjects": 100000},
   "collab": {"rooms": 1, "peers": 3, "maxRooms": 1024, "maxGuests": 256}
 }

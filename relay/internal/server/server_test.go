@@ -30,6 +30,12 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 	if response.StatusCode != http.StatusOK || health["service"] != "omp-relay" {
 		t.Fatalf("healthz status=%d body=%v", response.StatusCode, health)
 	}
+	if _, ok := health["storage"]; ok {
+		t.Fatalf("healthz must not report storage usage: %v", health)
+	}
+	if _, ok := health["collab"]; ok {
+		t.Fatalf("healthz must not report collab occupancy: %v", health)
+	}
 	if collabweb.Assets == nil {
 		if _, ok := health["collabWeb"]; ok {
 			t.Fatalf("healthz reported collabWeb without an embedded client: %v", health)
@@ -432,7 +438,7 @@ func getBytes(t *testing.T, url string) ([]byte, int) {
 	return body, response.StatusCode
 }
 
-type relayHealth struct {
+type relayStatus struct {
 	Storage struct {
 		UsedBytes   int64 `json:"usedBytes"`
 		MaxBytes    int64 `json:"maxBytes"`
@@ -447,15 +453,15 @@ type relayHealth struct {
 	} `json:"collab"`
 }
 
-func TestHealthzAndMetricsExposeStorageUsage(t *testing.T) {
+func TestStatusAndMetricsExposeStorageUsage(t *testing.T) {
 	s := newTestServer(t, relayserver.Config{StorageMaxBytes: 1 << 10, StorageMaxItems: 7})
 
-	health := fetchRelayHealth(t, s.URL)
-	if health.Storage.UsedBytes != 0 || health.Storage.ObjectCount != 0 || health.Storage.MaxBytes != 1<<10 || health.Storage.MaxObjects != 7 {
-		t.Fatalf("empty storage stats = %+v", health.Storage)
+	status := fetchRelayStatus(t, s.URL)
+	if status.Storage.UsedBytes != 0 || status.Storage.ObjectCount != 0 || status.Storage.MaxBytes != 1<<10 || status.Storage.MaxObjects != 7 {
+		t.Fatalf("empty storage stats = %+v", status.Storage)
 	}
-	if health.Collab.Rooms != 0 || health.Collab.Peers != 0 || health.Collab.MaxRooms != 1024 || health.Collab.MaxGuests != 256 {
-		t.Fatalf("empty collab stats = %+v", health.Collab)
+	if status.Collab.Rooms != 0 || status.Collab.Peers != 0 || status.Collab.MaxRooms != 1024 || status.Collab.MaxGuests != 256 {
+		t.Fatalf("empty collab stats = %+v", status.Collab)
 	}
 
 	share := postBlob(t, s.URL+"/s", bytes.Repeat([]byte{0x41}, 28), nil)
@@ -463,9 +469,9 @@ func TestHealthzAndMetricsExposeStorageUsage(t *testing.T) {
 	if share.StatusCode != http.StatusCreated {
 		t.Fatalf("share upload status=%d", share.StatusCode)
 	}
-	health = fetchRelayHealth(t, s.URL)
-	if health.Storage.UsedBytes != 28 || health.Storage.ObjectCount != 1 {
-		t.Fatalf("storage stats after upload = %+v", health.Storage)
+	status = fetchRelayStatus(t, s.URL)
+	if status.Storage.UsedBytes != 28 || status.Storage.ObjectCount != 1 {
+		t.Fatalf("storage stats after upload = %+v", status.Storage)
 	}
 
 	response, err := http.Get(s.URL + "/metrics")
@@ -497,19 +503,19 @@ func TestHealthzAndMetricsExposeStorageUsage(t *testing.T) {
 	}
 }
 
-func fetchRelayHealth(t *testing.T, baseURL string) relayHealth {
+func fetchRelayStatus(t *testing.T, baseURL string) relayStatus {
 	t.Helper()
-	response, err := http.Get(baseURL + "/healthz")
+	response, err := http.Get(baseURL + "/status")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	var health relayHealth
-	if err := json.NewDecoder(response.Body).Decode(&health); err != nil {
+	var status relayStatus
+	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
 		t.Fatal(err)
 	}
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("healthz status=%d", response.StatusCode)
+		t.Fatalf("status endpoint returned %d", response.StatusCode)
 	}
-	return health
+	return status
 }

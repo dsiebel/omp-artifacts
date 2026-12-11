@@ -118,6 +118,7 @@ func New(config Config) (*Server, error) {
 		},
 	}
 	mux.HandleFunc("GET /healthz", service.healthz)
+	mux.HandleFunc("GET /status", service.status)
 	mux.HandleFunc("GET /metrics", service.metrics)
 	mux.Handle("GET /r/{roomID}", hub)
 	share.NewHandler(store, config.ShareMaxBytes).Register(mux)
@@ -147,18 +148,22 @@ func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	stats := s.Stats()
 	payload := map[string]any{
 		"ok":      true,
 		"service": "omp-relay",
 		"version": 1,
-		"storage": stats.Storage,
-		"collab":  stats.Collab,
 	}
 	if collabweb.Metadata.Ref != "" {
 		payload["collabWeb"] = collabweb.Metadata
 	}
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// status reports storage usage and live collab occupancy for operators.
+func (s *Server) status(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.Stats())
 }
 
 // metrics exposes storage and collab gauges in Prometheus text exposition
