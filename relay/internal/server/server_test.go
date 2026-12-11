@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,12 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusOK || health["service"] != "omp-relay" {
 		t.Fatalf("healthz status=%d body=%v", response.StatusCode, health)
+	}
+	if _, ok := health["storage"]; ok {
+		t.Fatalf("healthz must not report storage usage: %v", health)
+	}
+	if _, ok := health["collab"]; ok {
+		t.Fatalf("healthz must not report collab occupancy: %v", health)
 	}
 	if collabweb.Assets == nil {
 		if _, ok := health["collabWeb"]; ok {
@@ -585,4 +592,86 @@ func getBytes(t *testing.T, url string) ([]byte, int) {
 		t.Fatal(err)
 	}
 	return body, response.StatusCode
+}
+
+type relayStatus struct {
+	Storage struct {
+		UsedBytes   int64 `json:"usedBytes"`
+		MaxBytes    int64 `json:"maxBytes"`
+		ObjectCount int64 `json:"objectCount"`
+		MaxObjects  int64 `json:"maxObjects"`
+	} `json:"storage"`
+	Collab struct {
+		Rooms     int `json:"rooms"`
+		Peers     int `json:"peers"`
+		MaxRooms  int `json:"maxRooms"`
+		MaxGuests int `json:"maxGuests"`
+	} `json:"collab"`
+}
+
+func TestStatusAndMetricsExposeStorageUsage(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{StorageMaxBytes: 1 << 10, StorageMaxItems: 7})
+
+	status := fetchRelayStatus(t, s.URL)
+	if status.Storage.UsedBytes != 0 || status.Storage.ObjectCount != 0 || status.Storage.MaxBytes != 1<<10 || status.Storage.MaxObjects != 7 {
+		t.Fatalf("empty storage stats = %+v", status.Storage)
+	}
+	if status.Collab.Rooms != 0 || status.Collab.Peers != 0 || status.Collab.MaxRooms != 1024 || status.Collab.MaxGuests != 256 {
+		t.Fatalf("empty collab stats = %+v", status.Collab)
+	}
+
+	share := postBlob(t, s.URL+"/s", bytes.Repeat([]byte{0x41}, 28), nil)
+	_ = share.Body.Close()
+	if share.StatusCode != http.StatusCreated {
+		t.Fatalf("share upload status=%d", share.StatusCode)
+	}
+	status = fetchRelayStatus(t, s.URL)
+	if status.Storage.UsedBytes != 28 || status.Storage.ObjectCount != 1 {
+		t.Fatalf("storage stats after upload = %+v", status.Storage)
+	}
+
+	response, err := http.Get(s.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("metrics status=%d err=%v", response.StatusCode, err)
+	}
+	if contentType := response.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "text/plain; version=0.0.4") {
+		t.Fatalf("metrics content-type = %q", contentType)
+	}
+	for _, want := range []string{
+		"\n# TYPE relay_storage_used_bytes gauge\n",
+		"\nrelay_storage_used_bytes 28\n",
+		"\nrelay_storage_max_bytes 1024\n",
+		"\nrelay_storage_objects 1\n",
+		"\nrelay_storage_max_objects 7\n",
+		"\nrelay_collab_rooms 0\n",
+		"\nrelay_collab_max_rooms 1024\n",
+		"\nrelay_collab_peers 0\n",
+		"\nrelay_collab_max_guests 256\n",
+	} {
+		if !bytes.Contains(metrics, []byte(want)) {
+			t.Fatalf("metrics missing %q:\n%s", want, metrics)
+		}
+	}
+}
+
+func fetchRelayStatus(t *testing.T, baseURL string) relayStatus {
+	t.Helper()
+	response, err := http.Get(baseURL + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status endpoint returned %d", response.StatusCode)
+	}
+	var status relayStatus
+	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	return status
 }

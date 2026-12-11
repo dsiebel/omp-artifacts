@@ -171,3 +171,27 @@ func newHubServer(hub *collab.Hub) *httptest.Server {
 	mux.Handle("GET /r/{roomID}", hub)
 	return httptest.NewServer(mux)
 }
+
+func TestStatsReportLiveRoomsAndPeers(t *testing.T) {
+	hub := collab.New(collab.Config{MaxRooms: 8, MaxGuests: 2})
+	server := newHubServer(hub)
+	defer server.Close()
+	defer hub.CloseAll()
+
+	if stats := hub.Stats(); stats.Rooms != 0 || stats.Peers != 0 || stats.MaxRooms != 8 || stats.MaxGuests != 2 {
+		t.Fatalf("empty hub stats = %+v", stats)
+	}
+	wsBase := "ws" + server.URL[len("http"):]
+	host := dial(t, wsBase+"/r/stats_room_12345?role=host")
+	defer host.CloseNow()
+	if stats := hub.Stats(); stats.Rooms != 1 || stats.Peers != 1 {
+		t.Fatalf("host-only stats = %+v", stats)
+	}
+	guest := dial(t, wsBase+"/r/stats_room_12345?role=guest")
+	defer guest.CloseNow()
+	// peer-joined is queued after the guest is attached, so it orders Stats.
+	read(t, host)
+	if stats := hub.Stats(); stats.Rooms != 1 || stats.Peers != 2 {
+		t.Fatalf("host and guest stats = %+v", stats)
+	}
+}

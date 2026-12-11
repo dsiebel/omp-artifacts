@@ -49,6 +49,8 @@ for multiple origins).
 | Route | Behavior |
 |---|---|
 | `GET /healthz` | JSON liveness response |
+| `GET /status` | JSON storage usage and collab occupancy |
+| `GET /metrics` | Prometheus text gauges for storage usage and collab occupancy |
 | `GET /r/<roomId>?role=host\|guest` | Collab WebSocket relay; opaque encrypted frames only |
 | `POST /s` | Store an AES-256-GCM share blob; raw body, `application/octet-stream`; returns `{"id":"…"}` |
 | `GET /s/<id>` | Client-side share viewer; key stays in URL fragment |
@@ -75,6 +77,39 @@ them unauthenticated, so `DELETE /s/<id>` needs no extra token: anyone holding t
 share link can remove it. Artifact mutation always requires `X-Artifact-Write-Token`.
 Deleted bytes are released immediately; version numbers keep increasing after a
 delete, so `v4` can follow `v3` with `v1`/`v2` gone.
+
+## Observability
+
+`/healthz` reports only application health: `ok`, `service`, and `version`, plus
+the embedded `collabWeb` build metadata. Capacity has its own endpoint so a quota
+probe never changes the liveness contract. `GET /status` returns the live
+snapshot:
+
+```json
+{
+  "storage": {"usedBytes": 1234, "maxBytes": 5368709120, "objectCount": 2, "maxObjects": 100000},
+  "collab": {"rooms": 1, "peers": 3, "maxRooms": 1024, "maxGuests": 256}
+}
+```
+
+Storage counters come from the in-memory accounting the writer path already
+enforces, so they include a restart's recounted state and never trigger a disk
+walk. `/metrics` exposes the same values in Prometheus text format:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `relay_storage_used_bytes` | gauge | Stored ciphertext bytes across `/s` and `/a` |
+| `relay_storage_max_bytes` | gauge | Configured total ciphertext limit |
+| `relay_storage_objects` | gauge | Stored blobs across `/s` and `/a` |
+| `relay_storage_max_objects` | gauge | Configured blob count limit |
+| `relay_collab_rooms` | gauge | Active collab rooms |
+| `relay_collab_max_rooms` | gauge | Configured simultaneous room limit |
+| `relay_collab_peers` | gauge | Connected peers, hosts included |
+| `relay_collab_max_guests` | gauge | Configured guests per room limit |
+
+`relay_collab_peers` counts hosts and guests across all rooms, while
+`relay_collab_max_guests` is a per-room guest limit; do not derive utilization
+from their ratio.
 
 ## Collab protocol
 

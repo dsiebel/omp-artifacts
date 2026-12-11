@@ -510,3 +510,21 @@ func privateTempDir(t *testing.T) string {
 	}
 	return dir
 }
+
+func TestStatsReportUsageAndLimits(t *testing.T) {
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 1 << 20, MaxObjects: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := store.Stats()
+	if empty.UsedBytes != 0 || empty.ObjectCount != 0 || empty.MaxBytes != 1<<20 || empty.MaxObjects != 20 {
+		t.Fatalf("empty stats = %+v", empty)
+	}
+	if _, err := store.PutShare([]byte("12345")); err != nil {
+		t.Fatal(err)
+	}
+	after := store.Stats()
+	if after.UsedBytes != 5 || after.ObjectCount != 1 {
+		t.Fatalf("stats after one share = %+v", after)
+	}
+}
