@@ -753,14 +753,17 @@ func recoverTrash(dir, manifestPath string) error {
 	if !hasTrash {
 		return nil
 	}
-	listed := map[int]struct{}{}
-	if encoded, err := os.ReadFile(manifestPath); err == nil {
-		var manifest ArtifactManifest
-		if json.Unmarshal(encoded, &manifest) == nil {
-			for _, entry := range manifest.Versions {
-				listed[entry.Version] = struct{}{}
-			}
-		}
+	encoded, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("read artifact manifest for trash recovery: %w", err)
+	}
+	var manifest ArtifactManifest
+	if err := json.Unmarshal(encoded, &manifest); err != nil {
+		return fmt.Errorf("parse artifact manifest for trash recovery: %w", err)
+	}
+	listed := make(map[int]struct{}, len(manifest.Versions))
+	for _, entry := range manifest.Versions {
+		listed[entry.Version] = struct{}{}
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -772,11 +775,17 @@ func recoverTrash(dir, manifestPath string) error {
 		if version, ok := versionFromBlobName(blobName); ok {
 			_, listedVersion := listed[version]
 			blobPath := filepath.Join(dir, blobName)
-			if _, err := os.Lstat(blobPath); listedVersion && errors.Is(err, os.ErrNotExist) {
+			_, statErr := os.Lstat(blobPath)
+			switch {
+			case errors.Is(statErr, os.ErrNotExist) && listedVersion:
 				if err := os.Rename(trashPath, blobPath); err != nil {
 					return err
 				}
 				continue
+			case statErr == nil, errors.Is(statErr, os.ErrNotExist):
+				// The blob is back or no longer listed: finish the delete.
+			default:
+				return statErr
 			}
 		}
 		if err := os.Remove(trashPath); err != nil {

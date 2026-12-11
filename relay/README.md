@@ -237,10 +237,12 @@ Retention is optional and off by default:
 - `--max-versions-per-artifact` prunes the oldest versions on append so churn
   cannot fill the quota. The latest version is always kept.
 
-A sweep goroutine runs at one tenth of the shortest configured TTL, between once a
-second and once an hour; it frees quota as it deletes. Restarts recount disk usage
-and finish any interrupted version delete. Configure TLS and operator-managed
-backups before exposing the relay publicly.
+TTL flags take Go durations with explicit units, for example `--share-ttl=720h`;
+a bare number is rejected. A sweep goroutine runs at one tenth of the shortest
+configured TTL, between once a second and once an hour; it frees quota as it
+deletes. Restarts recount disk usage, finish any interrupted version delete, and
+expose an artifact directory left by an interrupted create to `DELETE /a/<id>`.
+Configure TLS and operator-managed backups before exposing the relay publicly.
 
 ## Tests
 

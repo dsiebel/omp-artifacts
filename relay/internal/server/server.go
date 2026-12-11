@@ -196,7 +196,6 @@ func (s *Server) Shutdown() {
 	if s.stopSweep != nil {
 		s.stopSweep()
 		<-s.sweepDone
-		s.stopSweep = nil
 	}
 	s.hub.CloseAll()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

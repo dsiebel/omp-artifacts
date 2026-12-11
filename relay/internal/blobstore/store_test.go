@@ -180,7 +180,7 @@ func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
 }
 
 func TestDeleteShareAndArtifactFreesQuota(t *testing.T) {
-	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 10, MaxObjects: 10})
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 10, MaxObjects: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestDeleteArtifactVersionKeepsNumberingMonotonic(t *testing.T) {
 
 func TestMaxVersionsRetentionKeepsNewest(t *testing.T) {
 	root := privateTempDir(t)
-	store, err := New(Config{Root: root, MaxBytes: 16, MaxObjects: 50, MaxVersions: 2})
+	store, err := New(Config{Root: root, MaxBytes: 16, MaxObjects: 3, MaxVersions: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestSweepExpiredSharesAndArtifacts(t *testing.T) {
 func TestRecoverInterruptedVersionDelete(t *testing.T) {
 	root := privateTempDir(t)
 	writeToken := []byte("0123456789abcdef")
-	store, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 50})
+	store, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestRecoverInterruptedVersionDelete(t *testing.T) {
 	if err := os.Rename(filepath.Join(dir, "v1.blob"), filepath.Join(dir, "v1.blob.deleted")); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 50})
+	reopened, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,6 +420,9 @@ func TestRecoverInterruptedVersionDelete(t *testing.T) {
 		t.Fatalf("listed version was not restored: %v", err)
 	} else {
 		_ = file.Close()
+	}
+	if _, err := reopened.PutShare([]byte("x")); !errors.Is(err, ErrQuota) {
+		t.Fatalf("restored blob bytes not counted by recount: %v", err)
 	}
 	// Crash after the manifest rewrite: finish removing the retired blob.
 	manifest, err = reopened.GetArtifact(manifest.ID)
@@ -433,11 +436,37 @@ func TestRecoverInterruptedVersionDelete(t *testing.T) {
 	if err := writeManifest(dir, manifest); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 50}); err != nil {
+	if _, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 50}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "v1.blob.deleted")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retired blob still present: %v", err)
+	}
+}
+
+func TestRecoveryRefusesCorruptManifestWithTrash(t *testing.T) {
+	root := privateTempDir(t)
+	writeToken := []byte("0123456789abcdef")
+	store, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.CreateArtifact("report", "md", "", []byte("v1"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "artifacts", manifest.ID)
+	if err := os.Rename(filepath.Join(dir, "v1.blob"), filepath.Join(dir, "v1.blob.deleted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 10}); err == nil {
+		t.Fatal("New recovered over a corrupt manifest instead of failing closed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "v1.blob.deleted")); err != nil {
+		t.Fatalf("recovery destroyed the recoverable blob: %v", err)
 	}
 }
 
