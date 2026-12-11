@@ -40,6 +40,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /a", h.list)
 	mux.HandleFunc("POST /a", h.create)
 	mux.HandleFunc("PUT /a/{id}", h.addVersion)
+	mux.HandleFunc("DELETE /a/{id}", h.remove)
+	mux.HandleFunc("DELETE /a/{id}/v/{version}", h.removeVersion)
 	mux.HandleFunc("GET /a/{id}/meta", h.metadata)
 	mux.HandleFunc("GET /a/{id}/raw", h.rawLatest)
 	mux.HandleFunc("GET /a/{id}/v/{version}/raw", h.rawVersion)
@@ -101,9 +103,8 @@ func (h *Handler) addVersion(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	writeToken, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Artifact-Write-Token"))
-	if err != nil || len(writeToken) != 16 {
-		http.Error(w, "a valid X-Artifact-Write-Token is required", http.StatusForbidden)
+	writeToken, ok := artifactWriteToken(w, r)
+	if !ok {
 		return
 	}
 	if err := h.store.VerifyArtifactWriteToken(id, writeToken); err != nil {
@@ -126,6 +127,48 @@ func (h *Handler) addVersion(w http.ResponseWriter, r *http.Request) {
 	}
 	version := manifest.Versions[len(manifest.Versions)-1].Version
 	writeJSON(w, http.StatusCreated, map[string]any{"id": manifest.ID, "version": version, "url": "/a/" + manifest.ID})
+}
+
+func (h *Handler) remove(w http.ResponseWriter, r *http.Request) {
+	writeToken, ok := artifactWriteToken(w, r)
+	if !ok {
+		return
+	}
+	if err := h.store.DeleteArtifact(r.PathValue("id"), writeToken); err != nil {
+		h.writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) removeVersion(w http.ResponseWriter, r *http.Request) {
+	version, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil || version < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	writeToken, ok := artifactWriteToken(w, r)
+	if !ok {
+		return
+	}
+	if _, err := h.store.DeleteArtifactVersion(r.PathValue("id"), version, writeToken); err != nil {
+		if errors.Is(err, blobstore.ErrLastVersion) {
+			http.Error(w, "cannot delete the only artifact version; delete the artifact instead", http.StatusConflict)
+			return
+		}
+		h.writeStoreError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func artifactWriteToken(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	writeToken, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Artifact-Write-Token"))
+	if err != nil || len(writeToken) != 16 {
+		http.Error(w, "a valid X-Artifact-Write-Token is required", http.StatusForbidden)
+		return nil, false
+	}
+	return writeToken, true
 }
 
 func (h *Handler) readSealedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {

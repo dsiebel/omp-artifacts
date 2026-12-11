@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,25 +20,32 @@ import (
 )
 
 type Config struct {
-	ListenAddr       string
-	DataDir          string
-	WebRoot          string
-	TLSCert          string
-	TLSKey           string
-	ShareMaxBytes    int64
-	ArtifactMaxBytes int64
-	StorageMaxBytes  int64
-	StorageMaxItems  int64
-	MaxRooms         int
-	MaxGuests        int
-	AllowedOrigins   []string
-	EnableArtifacts  bool
+	ListenAddr             string
+	DataDir                string
+	WebRoot                string
+	TLSCert                string
+	TLSKey                 string
+	ShareMaxBytes          int64
+	ArtifactMaxBytes       int64
+	StorageMaxBytes        int64
+	StorageMaxItems        int64
+	MaxVersionsPerArtifact int64
+	ShareTTL               time.Duration
+	ArtifactTTL            time.Duration
+	SweepInterval          time.Duration
+	MaxRooms               int
+	MaxGuests              int
+	AllowedOrigins         []string
+	EnableArtifacts        bool
 }
 
 type Server struct {
 	httpServer *http.Server
 	hub        *collab.Hub
+	store      *blobstore.Store
 	config     Config
+	stopSweep  context.CancelFunc
+	sweepDone  chan struct{}
 }
 
 func New(config Config) (*Server, error) {
@@ -47,8 +55,11 @@ func New(config Config) (*Server, error) {
 	if config.DataDir == "" {
 		return nil, errors.New("data directory is required")
 	}
-	if config.ShareMaxBytes < 0 || config.ArtifactMaxBytes < 0 || config.StorageMaxBytes < 0 || config.StorageMaxItems < 0 {
+	if config.ShareMaxBytes < 0 || config.ArtifactMaxBytes < 0 || config.StorageMaxBytes < 0 || config.StorageMaxItems < 0 || config.MaxVersionsPerArtifact < 0 {
 		return nil, errors.New("storage size and item limits cannot be negative")
+	}
+	if config.ShareTTL < 0 || config.ArtifactTTL < 0 || config.SweepInterval < 0 {
+		return nil, errors.New("retention durations cannot be negative")
 	}
 	if config.ShareMaxBytes == 0 {
 		config.ShareMaxBytes = 1_000_000
@@ -87,7 +98,14 @@ func New(config Config) (*Server, error) {
 		}
 		config.WebRoot = root
 	}
-	store, err := blobstore.New(config.DataDir, config.StorageMaxBytes, config.StorageMaxItems)
+	store, err := blobstore.New(blobstore.Config{
+		Root:        config.DataDir,
+		MaxBytes:    config.StorageMaxBytes,
+		MaxObjects:  config.StorageMaxItems,
+		MaxVersions: config.MaxVersionsPerArtifact,
+		ShareTTL:    config.ShareTTL,
+		ArtifactTTL: config.ArtifactTTL,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -100,8 +118,9 @@ func New(config Config) (*Server, error) {
 		artifact.NewHandler(store, config.ArtifactMaxBytes).Register(mux)
 	}
 	mux.Handle("/", webHandler(config.WebRoot))
-	return &Server{
+	server := &Server{
 		hub:    hub,
+		store:  store,
 		config: config,
 		httpServer: &http.Server{
 			Addr:              config.ListenAddr,
@@ -110,9 +129,61 @@ func New(config Config) (*Server, error) {
 			IdleTimeout:       90 * time.Second,
 			MaxHeaderBytes:    64 << 10,
 		},
-	}, nil
+	}
+	server.startRetention()
+	return server, nil
 }
 func (s *Server) Handler() http.Handler { return s.httpServer.Handler }
+
+// startRetention starts the TTL sweep when a TTL is configured. It runs from
+// New so embedders and tests get retention without calling ListenAndServe.
+func (s *Server) startRetention() {
+	if s.config.ShareTTL <= 0 && s.config.ArtifactTTL <= 0 {
+		return
+	}
+	interval := s.config.SweepInterval
+	if interval <= 0 {
+		interval = retentionInterval(s.config.ShareTTL, s.config.ArtifactTTL)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.stopSweep = cancel
+	s.sweepDone = make(chan struct{})
+	go func() {
+		defer close(s.sweepDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				result, err := s.store.SweepExpired(time.Now())
+				if err != nil {
+					log.Printf("relay retention sweep: %v", err)
+					continue
+				}
+				if result.Shares > 0 || result.Artifacts > 0 {
+					log.Printf("relay retention sweep removed %d shares and %d artifacts (%d bytes)", result.Shares, result.Artifacts, result.Bytes)
+				}
+			}
+		}
+	}()
+}
+
+// retentionInterval sweeps at a tenth of the shortest TTL, at least once a
+// second and at most hourly.
+func retentionInterval(ttls ...time.Duration) time.Duration {
+	interval := time.Hour
+	for _, ttl := range ttls {
+		if ttl > 0 && ttl/10 < interval {
+			interval = ttl / 10
+		}
+	}
+	if interval < time.Second {
+		interval = time.Second
+	}
+	return interval
+}
 
 func (s *Server) ListenAndServe() error {
 	if s.config.TLSCert != "" {
@@ -122,6 +193,11 @@ func (s *Server) ListenAndServe() error {
 }
 
 func (s *Server) Shutdown() {
+	if s.stopSweep != nil {
+		s.stopSweep()
+		<-s.sweepDone
+		s.stopSweep = nil
+	}
 	s.hub.CloseAll()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

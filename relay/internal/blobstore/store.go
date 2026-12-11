@@ -27,8 +27,22 @@ var (
 	ErrCollision     = errors.New("storage id collision")
 	ErrUnauthorized  = errors.New("artifact authorization failed")
 	ErrInvalidCursor = errors.New("invalid artifact-list cursor")
+	ErrLastVersion   = errors.New("cannot delete the only artifact version")
 	idPattern        = regexp.MustCompile(`^[A-Za-z0-9_-]{10,64}$`)
 )
+
+// trashSuffix marks a version blob that is being retired. The blob keeps its
+// data until its manifest entry is gone, so a crash mid-delete is recoverable.
+const trashSuffix = ".deleted"
+
+type Config struct {
+	Root        string
+	MaxBytes    int64
+	MaxObjects  int64
+	MaxVersions int64
+	ShareTTL    time.Duration
+	ArtifactTTL time.Duration
+}
 
 type ArtifactVersion struct {
 	Version   int       `json:"version"`
@@ -53,17 +67,23 @@ type Store struct {
 	root        string
 	maxBytes    int64
 	maxObjects  int64
+	maxVersions int64
+	shareTTL    time.Duration
+	artifactTTL time.Duration
 	usedBytes   int64
 	objectCount int64
 	artifactIDs map[string]struct{}
 	mu          sync.Mutex
 }
 
-func New(root string, maxBytes, maxObjects int64) (*Store, error) {
-	if maxBytes <= 0 || maxObjects <= 0 {
+func New(config Config) (*Store, error) {
+	if config.MaxBytes <= 0 || config.MaxObjects <= 0 {
 		return nil, errors.New("storage limits must be positive")
 	}
-	root, err := filepath.Abs(root)
+	if config.MaxVersions < 0 || config.ShareTTL < 0 || config.ArtifactTTL < 0 {
+		return nil, errors.New("retention settings cannot be negative")
+	}
+	root, err := filepath.Abs(config.Root)
 	if err != nil {
 		return nil, fmt.Errorf("resolve storage root: %w", err)
 	}
@@ -75,15 +95,23 @@ func New(root string, maxBytes, maxObjects int64) (*Store, error) {
 			return nil, fmt.Errorf("secure %s store: %w", ns, err)
 		}
 	}
-	store := &Store{root: root, maxBytes: maxBytes, maxObjects: maxObjects, artifactIDs: make(map[string]struct{})}
-	if err := store.recount(); err != nil {
-		return nil, err
-	}
-	if store.usedBytes > maxBytes || store.objectCount > maxObjects {
-		return nil, errors.New("existing relay blobs exceed configured storage limits")
+	store := &Store{
+		root:        root,
+		maxBytes:    config.MaxBytes,
+		maxObjects:  config.MaxObjects,
+		maxVersions: config.MaxVersions,
+		shareTTL:    config.ShareTTL,
+		artifactTTL: config.ArtifactTTL,
+		artifactIDs: make(map[string]struct{}),
 	}
 	if err := store.rebuildArtifactIndex(); err != nil {
 		return nil, err
+	}
+	if err := store.recount(); err != nil {
+		return nil, err
+	}
+	if store.usedBytes > config.MaxBytes || store.objectCount > config.MaxObjects {
+		return nil, errors.New("existing relay blobs exceed configured storage limits")
 	}
 	return store, nil
 }
@@ -211,7 +239,12 @@ func (s *Store) writeArtifactVersion(id, title, kind, note string, data, writeTo
 		}
 	}
 
-	version := len(manifest.Versions) + 1
+	version := 1
+	for _, entry := range manifest.Versions {
+		if entry.Version >= version {
+			version = entry.Version + 1
+		}
+	}
 	blobName := fmt.Sprintf("v%d.blob", version)
 	blobPath := filepath.Join(dir, blobName)
 	if _, err := os.Lstat(blobPath); err == nil {
@@ -235,12 +268,7 @@ func (s *Store) writeArtifactVersion(id, title, kind, note string, data, writeTo
 	entry := ArtifactVersion{Version: version, Title: title, Kind: kind, Bytes: int64(len(data)), CreatedAt: now, Note: note}
 	manifest.Versions = append(manifest.Versions, entry)
 	manifest.Title, manifest.Kind, manifest.UpdatedAt = title, kind, now
-	encoded, err := json.MarshalIndent(manifest, "", "  ")
-	if err == nil {
-		encoded = append(encoded, '\n')
-		err = writeAtomic(manifestPath, encoded)
-	}
-	if err != nil {
+	if err := writeManifest(dir, manifest); err != nil {
 		_ = os.Remove(blobPath)
 		if create {
 			_ = os.Remove(tokenPath)
@@ -252,7 +280,246 @@ func (s *Store) writeArtifactVersion(id, title, kind, note string, data, writeTo
 	if create {
 		s.artifactIDs[id] = struct{}{}
 	}
+	if s.maxVersions > 0 && int64(len(manifest.Versions)) > s.maxVersions {
+		drop := make(map[int]struct{})
+		for _, old := range manifest.Versions[:len(manifest.Versions)-int(s.maxVersions)] {
+			drop[old.Version] = struct{}{}
+		}
+		// Retention is best effort after a successful publish; the next append
+		// retries if this pass fails.
+		if pruned, err := s.removeVersionsLocked(manifest, drop); err == nil {
+			manifest = pruned
+		}
+	}
 	return manifest, nil
+}
+
+// DeleteShare removes one stored share. Share ids are unguessable capability
+// tokens, so the HTTP layer exposes this without a separate authorization token.
+func (s *Store) DeleteShare(id string) error {
+	if !validID(id) {
+		return ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := filepath.Join(s.root, "share", id+".blob")
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return ErrNotFound
+	}
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	s.usedBytes -= info.Size()
+	s.objectCount--
+	return nil
+}
+
+func (s *Store) DeleteArtifact(id string, writeToken []byte) error {
+	if !validID(id) {
+		return ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(s.root, "artifacts", id)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := s.verifyArtifactWriteToken(id, writeToken); err != nil {
+		return err
+	}
+	return s.removeArtifactLocked(id)
+}
+
+func (s *Store) DeleteArtifactVersion(id string, version int, writeToken []byte) (ArtifactManifest, error) {
+	if !validID(id) || version < 1 {
+		return ArtifactManifest{}, ErrInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	manifest, err := s.GetArtifact(id)
+	if err != nil {
+		return ArtifactManifest{}, err
+	}
+	if err := s.verifyArtifactWriteToken(id, writeToken); err != nil {
+		return ArtifactManifest{}, err
+	}
+	found := false
+	for _, entry := range manifest.Versions {
+		if entry.Version == version {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ArtifactManifest{}, ErrNotFound
+	}
+	if len(manifest.Versions) == 1 {
+		return ArtifactManifest{}, ErrLastVersion
+	}
+	return s.removeVersionsLocked(manifest, map[int]struct{}{version: {}})
+}
+
+// removeVersionsLocked retires version blobs and rewrites the manifest once.
+// Callers must hold s.mu.
+func (s *Store) removeVersionsLocked(manifest ArtifactManifest, drop map[int]struct{}) (ArtifactManifest, error) {
+	dir := filepath.Join(s.root, "artifacts", manifest.ID)
+	type movedBlob struct {
+		trash string
+		blob  string
+		bytes int64
+	}
+	var renamed []movedBlob
+	restore := func() {
+		for _, moved := range renamed {
+			_ = os.Rename(moved.trash, moved.blob)
+		}
+	}
+	for version := range drop {
+		blobPath := filepath.Join(dir, fmt.Sprintf("v%d.blob", version))
+		info, err := os.Stat(blobPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			restore()
+			return manifest, err
+		}
+		trashPath := blobPath + trashSuffix
+		if err := os.Rename(blobPath, trashPath); err != nil {
+			restore()
+			return manifest, err
+		}
+		renamed = append(renamed, movedBlob{trash: trashPath, blob: blobPath, bytes: info.Size()})
+	}
+	kept := make([]ArtifactVersion, 0, len(manifest.Versions))
+	for _, entry := range manifest.Versions {
+		if _, drop := drop[entry.Version]; !drop {
+			kept = append(kept, entry)
+		}
+	}
+	manifest.Versions = kept
+	manifest.UpdatedAt = time.Now().UTC()
+	if err := writeManifest(dir, manifest); err != nil {
+		restore()
+		return manifest, err
+	}
+	for _, moved := range renamed {
+		_ = os.Remove(moved.trash)
+		s.usedBytes -= moved.bytes
+		s.objectCount--
+	}
+	return manifest, nil
+}
+
+func (s *Store) removeArtifactLocked(id string) error {
+	dir := filepath.Join(s.root, "artifacts", id)
+	var bytes int64
+	var objects int64
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".blob") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			bytes += info.Size()
+			objects++
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	s.usedBytes -= bytes
+	s.objectCount -= objects
+	delete(s.artifactIDs, id)
+	return nil
+}
+
+type SweepResult struct {
+	Shares    int   `json:"shares"`
+	Artifacts int   `json:"artifacts"`
+	Bytes     int64 `json:"bytes"`
+}
+
+// SweepExpired deletes shares older than ShareTTL and artifacts whose last
+// update is older than ArtifactTTL. It is a no-op for disabled TTLs.
+func (s *Store) SweepExpired(now time.Time) (SweepResult, error) {
+	var result SweepResult
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shareTTL > 0 {
+		entries, err := os.ReadDir(filepath.Join(s.root, "share"))
+		if err != nil {
+			return result, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".blob") {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			if now.Sub(info.ModTime()) < s.shareTTL {
+				continue
+			}
+			if err := os.Remove(filepath.Join(s.root, "share", entry.Name())); err != nil {
+				continue
+			}
+			s.usedBytes -= info.Size()
+			s.objectCount--
+			result.Shares++
+			result.Bytes += info.Size()
+		}
+	}
+	if s.artifactTTL > 0 {
+		for id := range s.artifactIDs {
+			manifest, err := s.GetArtifact(id)
+			if err != nil {
+				continue
+			}
+			if now.Sub(manifest.UpdatedAt) < s.artifactTTL {
+				continue
+			}
+			before := s.usedBytes
+			if err := s.removeArtifactLocked(id); err != nil {
+				continue
+			}
+			result.Artifacts++
+			result.Bytes += before - s.usedBytes
+		}
+	}
+	return result, nil
+}
+
+func writeManifest(dir string, manifest ArtifactManifest) error {
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	return writeAtomic(filepath.Join(dir, "manifest.json"), encoded)
 }
 
 func (s *Store) GetArtifact(id string) (ArtifactManifest, error) {
@@ -448,7 +715,8 @@ func (s *Store) rebuildArtifactIndex() error {
 		if !entry.IsDir() || !validID(entry.Name()) {
 			continue
 		}
-		manifestPath := filepath.Join(root, entry.Name(), "manifest.json")
+		dir := filepath.Join(root, entry.Name())
+		manifestPath := filepath.Join(dir, "manifest.json")
 		info, err := os.Stat(manifestPath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -459,9 +727,79 @@ func (s *Store) rebuildArtifactIndex() error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("refusing non-regular artifact manifest %q", manifestPath)
 		}
+		if err := recoverTrash(dir, manifestPath); err != nil {
+			return fmt.Errorf("recover artifact version delete: %w", err)
+		}
 		s.artifactIDs[entry.Name()] = struct{}{}
 	}
 	return nil
+}
+
+// recoverTrash settles version deletes interrupted between the blob rename and
+// the manifest rewrite: restore the blob if the manifest still lists the
+// version, otherwise finish the delete.
+func recoverTrash(dir, manifestPath string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	hasTrash := false
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), trashSuffix) {
+			hasTrash = true
+			break
+		}
+	}
+	if !hasTrash {
+		return nil
+	}
+	listed := map[int]struct{}{}
+	if encoded, err := os.ReadFile(manifestPath); err == nil {
+		var manifest ArtifactManifest
+		if json.Unmarshal(encoded, &manifest) == nil {
+			for _, entry := range manifest.Versions {
+				listed[entry.Version] = struct{}{}
+			}
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, trashSuffix) {
+			continue
+		}
+		trashPath := filepath.Join(dir, name)
+		blobName := strings.TrimSuffix(name, trashSuffix)
+		if version, ok := versionFromBlobName(blobName); ok {
+			_, listedVersion := listed[version]
+			blobPath := filepath.Join(dir, blobName)
+			if _, err := os.Lstat(blobPath); listedVersion && errors.Is(err, os.ErrNotExist) {
+				if err := os.Rename(trashPath, blobPath); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err := os.Remove(trashPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func versionFromBlobName(name string) (int, bool) {
+	raw, ok := strings.CutPrefix(name, "v")
+	if !ok {
+		return 0, false
+	}
+	raw, ok = strings.CutSuffix(raw, ".blob")
+	if !ok {
+		return 0, false
+	}
+	version, err := strconv.Atoi(raw)
+	if err != nil || version < 1 {
+		return 0, false
+	}
+	return version, true
 }
 
 func writeAtomic(path string, data []byte) error {

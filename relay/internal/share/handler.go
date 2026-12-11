@@ -29,6 +29,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /s", h.upload)
 	mux.HandleFunc("GET /s/{id}/raw", h.raw)
 	mux.HandleFunc("GET /s/{id}", h.view)
+	mux.HandleFunc("DELETE /s/{id}", h.remove)
 }
 
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +102,17 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 	_, _ = w.Write(page)
+}
+
+func (h *Handler) remove(w http.ResponseWriter, r *http.Request) {
+	switch err := h.store.DeleteShare(r.PathValue("id")); {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, blobstore.ErrNotFound), errors.Is(err, blobstore.ErrInvalid):
+		http.NotFound(w, r)
+	default:
+		http.Error(w, "could not delete share", http.StatusInternalServerError)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
