@@ -107,6 +107,10 @@ walk. `/metrics` exposes the same values in Prometheus text format:
 | `relay_collab_peers` | gauge | Connected peers, hosts included |
 | `relay_collab_max_guests` | gauge | Configured guests per room limit |
 
+`relay_collab_peers` counts hosts and guests across all rooms, while
+`relay_collab_max_guests` is a per-room guest limit; do not derive utilization
+from their ratio.
+
 ## Collab protocol
 
 The relay follows the [upstream collab relay contract](https://github.com/can1357/oh-my-pi/blob/main/docs/collab.md)

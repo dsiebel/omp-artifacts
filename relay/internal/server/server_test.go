@@ -666,12 +666,12 @@ func fetchRelayStatus(t *testing.T, baseURL string) relayStatus {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status endpoint returned %d", response.StatusCode)
+	}
 	var status relayStatus
 	if err := json.NewDecoder(response.Body).Decode(&status); err != nil {
 		t.Fatal(err)
-	}
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("status endpoint returned %d", response.StatusCode)
 	}
 	return status
 }
