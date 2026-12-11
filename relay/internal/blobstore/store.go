@@ -13,18 +13,21 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 var (
-	ErrNotFound     = errors.New("blob not found")
-	ErrQuota        = errors.New("relay storage quota exceeded")
-	ErrInvalid      = errors.New("invalid blob id")
-	ErrCollision    = errors.New("storage id collision")
-	ErrUnauthorized = errors.New("invalid artifact write token")
-	idPattern       = regexp.MustCompile(`^[A-Za-z0-9_-]{10,64}$`)
+	ErrNotFound      = errors.New("blob not found")
+	ErrQuota         = errors.New("relay storage quota exceeded")
+	ErrInvalid       = errors.New("invalid blob id")
+	ErrCollision     = errors.New("storage id collision")
+	ErrUnauthorized  = errors.New("artifact authorization failed")
+	ErrInvalidCursor = errors.New("invalid artifact-list cursor")
+	idPattern        = regexp.MustCompile(`^[A-Za-z0-9_-]{10,64}$`)
 )
 
 type ArtifactVersion struct {
@@ -33,6 +36,7 @@ type ArtifactVersion struct {
 	Kind      string    `json:"kind"`
 	Bytes     int64     `json:"bytes"`
 	CreatedAt time.Time `json:"createdAt"`
+	Note      string    `json:"note,omitempty"`
 }
 
 type ArtifactManifest struct {
@@ -51,6 +55,7 @@ type Store struct {
 	maxObjects  int64
 	usedBytes   int64
 	objectCount int64
+	artifactIDs map[string]struct{}
 	mu          sync.Mutex
 }
 
@@ -70,12 +75,15 @@ func New(root string, maxBytes, maxObjects int64) (*Store, error) {
 			return nil, fmt.Errorf("secure %s store: %w", ns, err)
 		}
 	}
-	store := &Store{root: root, maxBytes: maxBytes, maxObjects: maxObjects}
+	store := &Store{root: root, maxBytes: maxBytes, maxObjects: maxObjects, artifactIDs: make(map[string]struct{})}
 	if err := store.recount(); err != nil {
 		return nil, err
 	}
 	if store.usedBytes > maxBytes || store.objectCount > maxObjects {
 		return nil, errors.New("existing relay blobs exceed configured storage limits")
+	}
+	if err := store.rebuildArtifactIndex(); err != nil {
+		return nil, err
 	}
 	return store, nil
 }
@@ -121,12 +129,12 @@ func (s *Store) OpenShare(id string) (*os.File, fs.FileInfo, error) {
 	return s.openBlob("share", id)
 }
 
-func (s *Store) CreateArtifact(title, kind string, data, writeToken []byte) (ArtifactManifest, error) {
+func (s *Store) CreateArtifact(title, kind, note string, data, writeToken []byte) (ArtifactManifest, error) {
 	id, err := newID()
 	if err != nil {
 		return ArtifactManifest{}, err
 	}
-	return s.writeArtifactVersion(id, title, kind, data, writeToken, true)
+	return s.writeArtifactVersion(id, title, kind, note, data, writeToken, true)
 }
 
 func (s *Store) VerifyArtifactWriteToken(id string, writeToken []byte) error {
@@ -154,14 +162,14 @@ func (s *Store) verifyArtifactWriteToken(id string, writeToken []byte) error {
 	return nil
 }
 
-func (s *Store) AddArtifactVersion(id, title, kind string, data, writeToken []byte) (ArtifactManifest, error) {
+func (s *Store) AddArtifactVersion(id, title, kind, note string, data, writeToken []byte) (ArtifactManifest, error) {
 	if !validID(id) {
 		return ArtifactManifest{}, ErrInvalid
 	}
-	return s.writeArtifactVersion(id, title, kind, data, writeToken, false)
+	return s.writeArtifactVersion(id, title, kind, note, data, writeToken, false)
 }
 
-func (s *Store) writeArtifactVersion(id, title, kind string, data, writeToken []byte, create bool) (ArtifactManifest, error) {
+func (s *Store) writeArtifactVersion(id, title, kind, note string, data, writeToken []byte, create bool) (ArtifactManifest, error) {
 	if len(writeToken) != 16 {
 		return ArtifactManifest{}, ErrUnauthorized
 	}
@@ -178,15 +186,12 @@ func (s *Store) writeArtifactVersion(id, title, kind string, data, writeToken []
 	tokenPath := filepath.Join(dir, "write-token.sha256")
 	var manifest ArtifactManifest
 	if create {
-		if _, err := os.Stat(manifestPath); err == nil {
-			return ArtifactManifest{}, ErrCollision
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return ArtifactManifest{}, fmt.Errorf("check artifact id: %w", err)
-		}
-		if _, err := os.Lstat(tokenPath); err == nil {
-			return ArtifactManifest{}, ErrCollision
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return ArtifactManifest{}, fmt.Errorf("check artifact write-token path: %w", err)
+		for _, path := range []string{manifestPath, tokenPath} {
+			if _, err := os.Lstat(path); err == nil {
+				return ArtifactManifest{}, ErrCollision
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return ArtifactManifest{}, fmt.Errorf("check artifact metadata path: %w", err)
+			}
 		}
 		now := time.Now().UTC()
 		manifest = ArtifactManifest{Schema: 1, ID: id, Title: title, Kind: kind, CreatedAt: now, UpdatedAt: now}
@@ -215,9 +220,9 @@ func (s *Store) writeArtifactVersion(id, title, kind string, data, writeToken []
 		return ArtifactManifest{}, fmt.Errorf("check artifact version path: %w", err)
 	}
 	if create {
-		tokenHash := sha256.Sum256(writeToken)
-		if err := writeAtomic(tokenPath, tokenHash[:]); err != nil {
-			return ArtifactManifest{}, fmt.Errorf("write artifact token hash: %w", err)
+		writeHash := sha256.Sum256(writeToken)
+		if err := writeAtomic(tokenPath, writeHash[:]); err != nil {
+			return ArtifactManifest{}, fmt.Errorf("write artifact write-token hash: %w", err)
 		}
 	}
 	if err := writeAtomic(blobPath, data); err != nil {
@@ -227,7 +232,7 @@ func (s *Store) writeArtifactVersion(id, title, kind string, data, writeToken []
 		return ArtifactManifest{}, fmt.Errorf("write artifact version: %w", err)
 	}
 	now := time.Now().UTC()
-	entry := ArtifactVersion{Version: version, Title: title, Kind: kind, Bytes: int64(len(data)), CreatedAt: now}
+	entry := ArtifactVersion{Version: version, Title: title, Kind: kind, Bytes: int64(len(data)), CreatedAt: now, Note: note}
 	manifest.Versions = append(manifest.Versions, entry)
 	manifest.Title, manifest.Kind, manifest.UpdatedAt = title, kind, now
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
@@ -244,6 +249,9 @@ func (s *Store) writeArtifactVersion(id, title, kind string, data, writeToken []
 	}
 	s.usedBytes += int64(len(data))
 	s.objectCount++
+	if create {
+		s.artifactIDs[id] = struct{}{}
+	}
 	return manifest, nil
 }
 
@@ -264,6 +272,80 @@ func (s *Store) GetArtifact(id string) (ArtifactManifest, error) {
 		return ArtifactManifest{}, errors.New("artifact manifest is corrupt")
 	}
 	return manifest, nil
+}
+
+func (s *Store) ListArtifacts(limit int, cursor string) ([]ArtifactManifest, string, error) {
+	if limit == 0 {
+		limit = 100
+	}
+	if limit < 1 || limit > 500 {
+		return nil, "", ErrInvalidCursor
+	}
+	var cursorTime int64
+	var cursorID string
+	if cursor != "" {
+		decoded, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil {
+			return nil, "", ErrInvalidCursor
+		}
+		timePart, idPart, ok := strings.Cut(string(decoded), "|")
+		if !ok || !validID(idPart) {
+			return nil, "", ErrInvalidCursor
+		}
+		cursorTime, err = strconv.ParseInt(timePart, 10, 64)
+		if err != nil {
+			return nil, "", ErrInvalidCursor
+		}
+		cursorID = idPart
+	}
+
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.artifactIDs))
+	for id := range s.artifactIDs {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+	manifests := make([]ArtifactManifest, 0, len(ids))
+	for _, id := range ids {
+		manifest, err := s.GetArtifact(id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		manifests = append(manifests, manifest)
+	}
+	sort.Slice(manifests, func(i, j int) bool {
+		if manifests[i].UpdatedAt.Equal(manifests[j].UpdatedAt) {
+			return manifests[i].ID < manifests[j].ID
+		}
+		return manifests[i].UpdatedAt.After(manifests[j].UpdatedAt)
+	})
+	start := 0
+	if cursor != "" {
+		for start < len(manifests) {
+			updated := manifests[start].UpdatedAt.UnixNano()
+			if updated < cursorTime || updated == cursorTime && manifests[start].ID > cursorID {
+				break
+			}
+			start++
+		}
+	}
+	if start >= len(manifests) {
+		return []ArtifactManifest{}, "", nil
+	}
+	end := start + limit
+	if end > len(manifests) {
+		end = len(manifests)
+	}
+	page := append([]ArtifactManifest(nil), manifests[start:end]...)
+	next := ""
+	if end < len(manifests) {
+		last := page[len(page)-1]
+		next = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(last.UpdatedAt.UnixNano(), 10) + "|" + last.ID))
+	}
+	return page, next, nil
 }
 
 func (s *Store) OpenArtifactVersion(id string, version int) (*os.File, fs.FileInfo, error) {
@@ -354,6 +436,32 @@ func (s *Store) recount() error {
 		s.objectCount++
 		return nil
 	})
+}
+
+func (s *Store) rebuildArtifactIndex() error {
+	root := filepath.Join(s.root, "artifacts")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return fmt.Errorf("read artifact index: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !validID(entry.Name()) {
+			continue
+		}
+		manifestPath := filepath.Join(root, entry.Name(), "manifest.json")
+		info, err := os.Stat(manifestPath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read artifact manifest index: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular artifact manifest %q", manifestPath)
+		}
+		s.artifactIDs[entry.Name()] = struct{}{}
+	}
+	return nil
 }
 
 func writeAtomic(path string, data []byte) error {

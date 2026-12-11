@@ -35,21 +35,21 @@ func TestShareAndArtifactNamespacesAndVersions(t *testing.T) {
 	}
 
 	writeToken := []byte("0123456789abcdef")
-	first, err := store.CreateArtifact("Quarterly Report", "md", []byte("encrypted v1"), writeToken)
+	first, err := store.CreateArtifact("Quarterly Report", "md", "first", []byte("encrypted v1"), writeToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := store.AddArtifactVersion(first.ID, "Quarterly Report", "html", []byte("encrypted v2"), writeToken)
+	second, err := store.AddArtifactVersion(first.ID, "Quarterly Report", "html", "second", []byte("encrypted v2"), writeToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.ID == shareID || second.ID != first.ID || len(second.Versions) != 2 {
 		t.Fatalf("unexpected ids/version count: share=%s first=%+v second=%+v", shareID, first, second)
 	}
-	if second.Kind != "html" || second.Title != "Quarterly Report" || second.Versions[1].Version != 2 {
+	if second.Kind != "html" || second.Title != "Quarterly Report" || second.Versions[1].Version != 2 || second.Versions[1].Note != "second" {
 		t.Fatalf("latest artifact metadata not updated: %+v", second)
 	}
-	if _, err := store.AddArtifactVersion(first.ID, "Quarterly Report", "md", []byte("unauthorized"), []byte("xxxxxxxxxxxxxxxx")); !errors.Is(err, ErrUnauthorized) {
+	if _, err := store.AddArtifactVersion(first.ID, "Quarterly Report", "md", "unauthorized", []byte("unauthorized"), []byte("xxxxxxxxxxxxxxxx")); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("wrong write token error = %v, want ErrUnauthorized", err)
 	}
 	artifactFile, _, err := store.OpenArtifactVersion(first.ID, 1)
@@ -64,6 +64,54 @@ func TestShareAndArtifactNamespacesAndVersions(t *testing.T) {
 	if err != nil || len(manifest.Versions) != 2 {
 		t.Fatalf("manifest versions=%d err=%v", len(manifest.Versions), err)
 	}
+	listed, next, err := store.ListArtifacts(100, "")
+	if err != nil || len(listed) != 1 || listed[0].ID != first.ID || next != "" {
+		t.Fatalf("global list = %d artifacts, next=%q, err=%v", len(listed), next, err)
+	}
+}
+
+func TestGlobalArtifactListPaginationAndRestart(t *testing.T) {
+	root := t.TempDir()
+	store, err := New(root, 1<<20, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeToken := []byte("0123456789abcdef")
+	ids := make(map[string]struct{})
+	for _, title := range []string{"First", "Second", "Third"} {
+		manifest, err := store.CreateArtifact(title, "md", "", []byte("encrypted bytes"), writeToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[manifest.ID] = struct{}{}
+	}
+	if len(ids) != 3 {
+		t.Fatalf("created artifact ids = %d, want 3", len(ids))
+	}
+	firstPage, cursor, err := store.ListArtifacts(2, "")
+	if err != nil || len(firstPage) != 2 || cursor == "" {
+		t.Fatalf("first page len=%d cursor=%q err=%v", len(firstPage), cursor, err)
+	}
+	secondPage, next, err := store.ListArtifacts(2, cursor)
+	if err != nil || len(secondPage) != 1 || next != "" {
+		t.Fatalf("second page len=%d next=%q err=%v", len(secondPage), next, err)
+	}
+	for _, m := range append(firstPage, secondPage...) {
+		if _, exists := ids[m.ID]; !exists {
+			t.Fatalf("unexpected listed artifact %q", m.ID)
+		}
+	}
+	reopened, err := New(root, 1<<20, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, _, err := reopened.ListArtifacts(100, "")
+	if err != nil || len(recovered) != 3 {
+		t.Fatalf("reopened global list len=%d err=%v", len(recovered), err)
+	}
+	if _, _, err := reopened.ListArtifacts(2, "not-a-cursor"); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("invalid cursor error = %v, want ErrInvalidCursor", err)
+	}
 }
 
 func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
@@ -75,17 +123,17 @@ func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
 	if _, err := store.PutShare([]byte("123456")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateArtifact("small", "txt", []byte("12345"), []byte("0123456789abcdef")); !errors.Is(err, ErrQuota) {
+	if _, err := store.CreateArtifact("small", "txt", "", []byte("12345"), []byte("0123456789abcdef")); !errors.Is(err, ErrQuota) {
 		t.Fatalf("cross-endpoint quota error = %v, want ErrQuota", err)
 	}
 	reopened, err := New(root, 10, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reopened.CreateArtifact("small", "txt", []byte("1234"), []byte("0123456789abcdef")); err != nil {
+	if _, err := reopened.CreateArtifact("small", "txt", "", []byte("1234"), []byte("0123456789abcdef")); err != nil {
 		t.Fatalf("artifact should fit persisted remaining quota: %v", err)
 	}
-	if _, err := reopened.AddArtifactVersion(mustID(t, reopened), "small", "txt", []byte("x"), []byte("0123456789abcdef")); !errors.Is(err, ErrQuota) {
+	if _, err := reopened.AddArtifactVersion(mustID(t, reopened), "small", "txt", "", []byte("x"), []byte("0123456789abcdef")); !errors.Is(err, ErrQuota) {
 		t.Fatalf("object-count limit error = %v, want ErrQuota", err)
 	}
 }

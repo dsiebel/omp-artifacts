@@ -37,6 +37,7 @@ func NewHandler(store *blobstore.Store, maxBytes int64) *Handler {
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /a", h.list)
 	mux.HandleFunc("POST /a", h.create)
 	mux.HandleFunc("PUT /a/{id}", h.addVersion)
 	mux.HandleFunc("GET /a/{id}/meta", h.metadata)
@@ -46,8 +47,30 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /a/{id}", h.view)
 }
 
+func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	limit := 0
+	if value := r.URL.Query().Get("limit"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			http.Error(w, "limit must be an integer between 1 and 500", http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+	artifacts, nextCursor, err := h.store.ListArtifacts(limit, r.URL.Query().Get("cursor"))
+	if err != nil {
+		if errors.Is(err, blobstore.ErrInvalidCursor) {
+			http.Error(w, "invalid artifact list cursor or limit", http.StatusBadRequest)
+		} else {
+			http.Error(w, "could not list artifacts", http.StatusInternalServerError)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"artifacts": artifacts, "nextCursor": nextCursor})
+}
+
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
-	title, kind, err := artifactHeaders(r)
+	title, kind, note, err := artifactHeaders(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -61,7 +84,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not create artifact write token", http.StatusInternalServerError)
 		return
 	}
-	manifest, err := h.store.CreateArtifact(title, kind, data, writeToken)
+	manifest, err := h.store.CreateArtifact(title, kind, note, data, writeToken)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
@@ -78,11 +101,6 @@ func (h *Handler) addVersion(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	title, kind, err := artifactHeaders(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
 	writeToken, err := base64.RawURLEncoding.DecodeString(r.Header.Get("X-Artifact-Write-Token"))
 	if err != nil || len(writeToken) != 16 {
 		http.Error(w, "a valid X-Artifact-Write-Token is required", http.StatusForbidden)
@@ -92,19 +110,22 @@ func (h *Handler) addVersion(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
+	title, kind, note, err := artifactHeaders(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	data, ok := h.readSealedBody(w, r)
 	if !ok {
 		return
 	}
-	manifest, err := h.store.AddArtifactVersion(id, title, kind, data, writeToken)
+	manifest, err := h.store.AddArtifactVersion(id, title, kind, note, data, writeToken)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
 	}
 	version := manifest.Versions[len(manifest.Versions)-1].Version
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"id": manifest.ID, "version": version, "url": "/a/" + manifest.ID,
-	})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": manifest.ID, "version": version, "url": "/a/" + manifest.ID})
 }
 
 func (h *Handler) readSealedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -132,16 +153,20 @@ func (h *Handler) readSealedBody(w http.ResponseWriter, r *http.Request) ([]byte
 	return data, true
 }
 
-func artifactHeaders(r *http.Request) (string, string, error) {
+func artifactHeaders(r *http.Request) (string, string, string, error) {
 	title := strings.TrimSpace(artifactTitleControl.ReplaceAllString(r.Header.Get("X-Artifact-Title"), ""))
 	if title == "" || !utf8.ValidString(title) || len([]rune(title)) > 200 {
-		return "", "", errors.New("X-Artifact-Title must contain 1 to 200 printable characters")
+		return "", "", "", errors.New("X-Artifact-Title must contain 1 to 200 printable characters")
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Artifact-Kind")))
 	if _, ok := allowedKinds[kind]; !ok {
-		return "", "", errors.New("X-Artifact-Kind must be one of md, html, svg, csv, txt, json, png, jpeg, gif, webp")
+		return "", "", "", errors.New("X-Artifact-Kind must be one of md, html, svg, csv, txt, json, png, jpeg, gif, webp")
 	}
-	return title, kind, nil
+	note := strings.TrimSpace(artifactTitleControl.ReplaceAllString(r.Header.Get("X-Artifact-Note"), ""))
+	if len([]rune(note)) > 300 {
+		return "", "", "", errors.New("X-Artifact-Note cannot exceed 300 characters")
+	}
+	return title, kind, note, nil
 }
 
 func (h *Handler) metadata(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +246,7 @@ func (h *Handler) writeStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, blobstore.ErrNotFound), errors.Is(err, blobstore.ErrInvalid):
 		http.Error(w, "not found", http.StatusNotFound)
 	case errors.Is(err, blobstore.ErrUnauthorized):
-		http.Error(w, "invalid artifact write token", http.StatusForbidden)
+		http.Error(w, "invalid artifact authorization token", http.StatusForbidden)
 	case errors.Is(err, blobstore.ErrQuota):
 		http.Error(w, "relay storage quota exceeded", http.StatusInsufficientStorage)
 	default:
