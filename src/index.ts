@@ -19,7 +19,8 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { homedir } from "node:os";
 import type { Server } from "bun";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { configuredRemoteBase, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteViewerURL } from "./remote";
+import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { artifactBaseFromRelayUrl, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteBaseFromUrl, remoteViewerURL } from "./remote";
 
 // ---------------------------------------------------------------- config
 
@@ -911,17 +912,26 @@ function kindOrThrow(kind: string | undefined): Kind {
 	return k as Kind;
 }
 
-function activeBackend(): "local" | "remote" {
-	return process.env.OMP_ARTIFACTS_REMOTE_URL?.trim() ? "remote" : "local";
+function relayBase(pi: ExtensionAPI): string | undefined {
+	const env = process.env.OMP_ARTIFACTS_REMOTE_URL?.trim();
+	if (env) return remoteBaseFromUrl(env);
+	const settings = pi.pi.settings;
+	const share = lookup("share.serverUrl");
+	const shareUrl = share?.isConfigured(settings) ? share.get(settings) : undefined;
+	if (typeof shareUrl === "string" && shareUrl.trim()) return artifactBaseFromRelayUrl(shareUrl, "share.serverUrl");
+	const collab = lookup("collab.relayUrl");
+	const collabUrl = collab?.isConfigured(settings) ? collab.get(settings) : undefined;
+	if (typeof collabUrl === "string" && collabUrl.trim()) return artifactBaseFromRelayUrl(collabUrl, "collab.relayUrl");
+	return undefined;
 }
 
 function rejectBackendOverride(flags: Record<string, string | boolean>): void {
 	if (Object.hasOwn(flags, "remote") || Object.hasOwn(flags, "destination")) {
-		throw new ArtifactError("backend is selected automatically: set OMP_ARTIFACTS_REMOTE_URL for remote artifacts, or unset it for local artifacts");
+		throw new ArtifactError("backend is selected automatically: set OMP_ARTIFACTS_REMOTE_URL or configure a relay (share.serverUrl / collab.relayUrl) for remote artifacts, or unset them for local artifacts");
 	}
 }
 
-export async function publishCore(input: PublishInput, ctx: unknown): Promise<PublishOutcome> {
+export async function publishCore(input: PublishInput, ctx: unknown, configuredBase?: string): Promise<PublishOutcome> {
 	const title = typeof input.title === "string" ? input.title.trim() : "";
 	if (!title) throw new ArtifactError("a non-empty `title` is required");
 	const hasContent = input.content !== undefined && input.content !== null;
@@ -955,12 +965,14 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 		data = bytes;
 	}
 
-	if (activeBackend() === "remote") {
+	const env = process.env.OMP_ARTIFACTS_REMOTE_URL?.trim();
+	const base = configuredBase ?? (env ? remoteBaseFromUrl(env) : undefined);
+	if (base) {
 		if (input.update && !input.id) {
 			throw new ArtifactError("remote updates require the remote artifact id returned by its first publish");
 		}
 		const remote = await publishRemote({
-			base: configuredRemoteBase(),
+			base,
 			root: ROOT,
 			title,
 			kind,
@@ -1028,8 +1040,7 @@ export async function publishCore(input: PublishInput, ctx: unknown): Promise<Pu
 }
 
 
-async function remoteArtifactListText(limit: number | undefined, cursor: string | undefined) {
-	const base = configuredRemoteBase();
+async function remoteArtifactListText(base: string, limit: number | undefined, cursor: string | undefined) {
 	const page = await listRemote(base, limit ?? 100, cursor ?? "");
 	const lines = page.artifacts.map(manifest => {
 		const latest = manifest.versions[manifest.versions.length - 1];
@@ -1042,12 +1053,11 @@ async function remoteArtifactListText(limit: number | undefined, cursor: string 
 	return { text, details: { destination: "remote", count: page.artifacts.length, nextCursor: page.nextCursor, base } };
 }
 
-async function remoteArtifactGetText(input: {
+async function remoteArtifactGetText(base: string, input: {
 	id?: string;
 	link?: string;
 	version?: number;
 }): Promise<{ text: string; details: Record<string, unknown> }> {
-	const base = configuredRemoteBase();
 	const remote = await getRemoteArtifact({ base, root: ROOT, ...input });
 	const filePath = remote.path;
 	const header =
@@ -1121,7 +1131,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 		name: "publish",
 		label: "Publish artifact",
 		description:
-			`Publish using the configured artifacts backend: local when OMP_ARTIFACTS_REMOTE_URL is unset, encrypted remote when it is set. ` +
+			`Publish using the configured artifacts backend: local when no relay is configured; encrypted remote when OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl is configured. ` +
 			`Pass inline content or a source path. Kinds: ${KINDS.join(", ")}. For remote updates, pass the remote id returned by its first publish. ` +
 			`The remote viewer link is read-only; edit credentials are stored locally. Returns id, version, URL, and a local file path only for local publishes.`,
 		parameters: z.object({
@@ -1139,7 +1149,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 			}
 			try {
 				// params passed schema validation; cast restores the field names omptype inference loses
-				const out = await publishCore(params as PublishInput, ctx);
+				const out = await publishCore(params as PublishInput, ctx, relayBase(pi));
 				return { content: [{ type: "text", text: out.text }], details: out.details };
 			} catch (err) {
 				return { content: [{ type: "text", text: `Error: ${errMessage(err)}` }], isError: true };
@@ -1151,7 +1161,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 		name: "artifacts",
 		label: "Artifacts",
 		description:
-			`List or read artifacts using the configured backend: local when OMP_ARTIFACTS_REMOTE_URL is unset, relay when set. ` +
+			`List or read artifacts using the configured backend: local when no relay is configured; relay when OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl is configured. ` +
 			`Remote listing exposes public metadata for all artifacts on the relay; remote get decrypts only when this installation has the key or you provide the viewer link. ` +
 			`Text content is returned inline (bounded); binary and large artifacts return a local cached file path.`,
 		parameters: z.object({
@@ -1168,10 +1178,10 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 			}
 			try {
 				const action = params.action ?? "list";
-				const backend = activeBackend();
+				const base = relayBase(pi);
 				if (action === "list") {
-					if (backend === "remote") {
-						const result = await remoteArtifactListText(params.limit, params.cursor);
+					if (base) {
+						const result = await remoteArtifactListText(base, params.limit, params.cursor);
 						return { content: [{ type: "text", text: result.text }], details: result.details };
 					}
 					const list = await store.list();
@@ -1198,11 +1208,11 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 						if (!Number.isInteger(n) || n < 1) throw new ArtifactError(`invalid version: ${params.version}`);
 						version = n;
 					}
-					if (backend === "remote") {
+					if (base) {
 						if (typeof params.id !== "string" && typeof params.link !== "string") {
 							throw new ArtifactError('remote get requires an id previously published here or a full remote viewer `link`');
 						}
-						const result = await remoteArtifactGetText({
+						const result = await remoteArtifactGetText(base, {
 							...(typeof params.id === "string" ? { id: params.id } : {}),
 							...(typeof params.link === "string" ? { link: params.link } : {}),
 							...(version === undefined ? {} : { version }),
@@ -1270,6 +1280,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 						...(flags.update === true ? { update: true } : {}),
 					},
 					ctx,
+					relayBase(pi),
 				);
 				ctx.ui?.notify(out.text, "info");
 				if (out.url && ctx.mode === "tui") openBrowser(out.url);
@@ -1288,9 +1299,10 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 			try {
 				rejectBackendOverride(flags);
 				if (sub === "list") {
-					if (activeBackend() === "remote") {
+					const base = relayBase(pi);
+					if (base) {
 						const limit = typeof flags.limit === "string" ? Number(flags.limit) : 100;
-						const page = await remoteArtifactListText(limit, typeof flags.cursor === "string" ? flags.cursor : undefined);
+						const page = await remoteArtifactListText(base, limit, typeof flags.cursor === "string" ? flags.cursor : undefined);
 						notify(page.text);
 						return;
 					}
@@ -1318,9 +1330,9 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 				}
 				if (sub === "open" || sub === "view") {
 					const id = pos[1];
-					if (activeBackend() === "remote") {
+					const base = relayBase(pi);
+					if (base) {
 						if (!id) throw new ArtifactError("/artifacts open <remote-id> requires an id when the remote backend is configured");
-						const base = configuredRemoteBase();
 						const remoteState = await loadRemoteState(ROOT, base, id);
 						if (!remoteState) throw new ArtifactError(`no locally saved view key for remote artifact ${id}; use the artifacts tool with its viewer link`);
 						const url = remoteViewerURL(base, id, remoteState.key);

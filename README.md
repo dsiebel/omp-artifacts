@@ -59,9 +59,10 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
 ### Agent tools
 
 - `publish` — publish inline text or a filesystem/`local://` source as a versioned
-  artifact using the configured backend: local when `OMP_ARTIFACTS_REMOTE_URL` is
-  unset, encrypted remote when set. Supported kinds: `md`, `html`, `svg`, `csv`,
-  `txt`, `json`, `png`, `jpeg`, `gif`, `webp`. Use `id` to add a version.
+  artifact using the configured backend: local when no relay is configured, encrypted
+  remote when `OMP_ARTIFACTS_REMOTE_URL`, `share.serverUrl`, or `collab.relayUrl` is
+  configured. Supported kinds: `md`, `html`, `svg`, `csv`, `txt`, `json`, `png`,
+  `jpeg`, `gif`, `webp`. Use `id` to add a version.
 - `artifacts` — list/get from the same configured backend; remote list shows public
   relay metadata, while remote get decrypts artifacts this installation can access.
 
@@ -86,7 +87,7 @@ Environment overrides:
 - `OMP_ARTIFACTS_HOST` — bind address (default `127.0.0.1`; keep loopback)
 - `OMP_ARTIFACTS_AUTOSTART=1` — start the viewer at extension load
 - `OMP_ARTIFACTS_REMOTE_URL` — relay artifact base, e.g. `https://relay.example.com/a`;
-  when set, selects remote for publish/list/get; when unset, selects local.
+  overrides the relay derived from omp settings and selects remote for publish/list/get.
 
 
 See `~/.omp/artifacts/README.md` in the existing local installation for fuller
@@ -95,9 +96,10 @@ route and security notes.
 ## Remote publishing
 
 Backend selection is automatic and shared by the `publish` and `artifacts` tools and
-their slash commands. If `OMP_ARTIFACTS_REMOTE_URL` is unset, publish/list/get use
-the local store. If it is set, those operations use the configured relay; there is
-no per-command local/remote override.
+their slash commands. `OMP_ARTIFACTS_REMOTE_URL` takes precedence; otherwise, the
+extension uses the configured `share.serverUrl` relay, then `collab.relayUrl`. When
+neither setting is explicitly configured, publish/list/get use the local store. There
+is no per-command local/remote override.
 
 Remote publishing encrypts documents client-side with AES-256-GCM before upload.
 The extension saves the AES key and per-artifact write token in owner-only files
@@ -115,9 +117,10 @@ version updates. `/artifacts open <id>` opens a remote artifact only when this
 installation has its viewing key. The `serve` and `stop` subcommands continue to
 manage the local viewer.
 
-`OMP_ARTIFACTS_REMOTE_URL` is environment-based; this extension cannot add a
-custom setting to OMP's Settings panel. Use the active process environment to
-configure it.
+The extension adds no relay setting of its own. It reuses omp's configured
+`share.serverUrl` (mapping its `/s` origin to the relay's `/a` artifact endpoint), or
+`collab.relayUrl` (`wss://` maps to `https://`). `OMP_ARTIFACTS_REMOTE_URL` overrides
+both and must point directly at `/a`.
 
 ## Development smoke check
 
