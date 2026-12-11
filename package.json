@@ -1,6 +1,6 @@
 {
   "name": "omp-artifacts",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Local-first versioned artifact publishing and viewing for omp",
   "type": "module",
   "license": "MIT",
@@ -9,6 +9,8 @@
     "url": "git+https://github.com/dsiebel/omp-artifacts.git"
   },
   "omp": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
   }
 }
