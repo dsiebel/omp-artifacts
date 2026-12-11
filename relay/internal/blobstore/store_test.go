@@ -7,10 +7,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestShareAndArtifactNamespacesAndVersions(t *testing.T) {
-	store, err := New(privateTempDir(t), 1<<20, 20)
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 1 << 20, MaxObjects: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestShareAndArtifactNamespacesAndVersions(t *testing.T) {
 
 func TestGlobalArtifactListPaginationAndRestart(t *testing.T) {
 	root := privateTempDir(t)
-	store, err := New(root, 1<<20, 20)
+	store, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +102,7 @@ func TestGlobalArtifactListPaginationAndRestart(t *testing.T) {
 			t.Fatalf("unexpected listed artifact %q", m.ID)
 		}
 	}
-	reopened, err := New(root, 1<<20, 20)
+	reopened, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestGlobalArtifactListPaginationAndRestart(t *testing.T) {
 
 func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
 	root := privateTempDir(t)
-	store, err := New(root, 10, 2)
+	store, err := New(Config{Root: root, MaxBytes: 10, MaxObjects: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
 	if _, err := store.CreateArtifact("small", "txt", "", []byte("12345"), []byte("0123456789abcdef")); !errors.Is(err, ErrQuota) {
 		t.Fatalf("cross-endpoint quota error = %v, want ErrQuota", err)
 	}
-	reopened, err := New(root, 10, 2)
+	reopened, err := New(Config{Root: root, MaxBytes: 10, MaxObjects: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestQuotaSharedAcrossEndpointsAndSurvivesRestart(t *testing.T) {
 }
 
 func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
-	store, err := New(privateTempDir(t), 100, 10)
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 100, MaxObjects: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +157,7 @@ func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "share", "existing.blob"), []byte("12345"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(root, 4, 10); err == nil {
+	if _, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 10}); err == nil {
 		t.Fatal("New accepted existing storage larger than configured quota")
 	}
 	if runtime.GOOS == "windows" {
@@ -166,7 +167,7 @@ func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
 	if err := os.Chmod(unsafeRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(unsafeRoot, 100, 10); err == nil {
+	if _, err := New(Config{Root: unsafeRoot, MaxBytes: 100, MaxObjects: 10}); err == nil {
 		t.Fatal("New accepted a group/world-accessible storage root")
 	}
 	info, err := os.Stat(unsafeRoot)
@@ -175,6 +176,297 @@ func TestRejectsUnsafeIdsAndOverQuotaStartup(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o755 {
 		t.Fatalf("New changed existing parent permissions to %04o", info.Mode().Perm())
+	}
+}
+
+func TestDeleteShareAndArtifactFreesQuota(t *testing.T) {
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 10, MaxObjects: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shareID, err := store.PutShare([]byte("123456"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteShare(shareID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.OpenShare(shareID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted share open error = %v, want ErrNotFound", err)
+	}
+	if err := store.DeleteShare(shareID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second share delete error = %v, want ErrNotFound", err)
+	}
+	writeToken := []byte("0123456789abcdef")
+	artifact, err := store.CreateArtifact("report", "md", "", []byte("1234"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteArtifact(artifact.ID, []byte("xxxxxxxxxxxxxxxx")); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("artifact delete with wrong token error = %v, want ErrUnauthorized", err)
+	}
+	if err := store.DeleteArtifact(artifact.ID, writeToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetArtifact(artifact.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted artifact get error = %v, want ErrNotFound", err)
+	}
+	if err := store.DeleteArtifact(artifact.ID, writeToken); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second artifact delete error = %v, want ErrNotFound", err)
+	}
+	// An interrupted create leaves a token and blob without a manifest; it must
+	// still be deletable and release quota.
+	orphan, err := store.CreateArtifact("orphan", "md", "", []byte("1234"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(store.Root(), "artifacts", orphan.ID, "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteArtifact(orphan.ID, writeToken); err != nil {
+		t.Fatalf("orphan artifact delete: %v", err)
+	}
+	if _, err := store.PutShare(make([]byte, 10)); err != nil {
+		t.Fatalf("quota was not released by deletes: %v", err)
+	}
+}
+
+func TestDeleteArtifactVersionKeepsNumberingMonotonic(t *testing.T) {
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 1 << 20, MaxObjects: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeToken := []byte("0123456789abcdef")
+	created, err := store.CreateArtifact("report", "md", "", []byte("v1"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"v2", "v3"} {
+		if _, err := store.AddArtifactVersion(created.ID, "report", "md", "", []byte(data), writeToken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := store.DeleteArtifactVersion(created.ID, 2, writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Versions) != 2 || manifest.Versions[0].Version != 1 || manifest.Versions[1].Version != 3 {
+		t.Fatalf("versions after deleting v2 = %+v, want v1 and v3", manifest.Versions)
+	}
+	if _, _, err := store.OpenArtifactVersion(created.ID, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted version open error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.DeleteArtifactVersion(created.ID, 1, []byte("xxxxxxxxxxxxxxxx")); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("version delete with wrong token error = %v, want ErrUnauthorized", err)
+	}
+	if _, err := store.DeleteArtifactVersion(created.ID, 9, writeToken); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing version delete error = %v, want ErrNotFound", err)
+	}
+	appended, err := store.AddArtifactVersion(created.ID, "report", "md", "", []byte("v4"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := appended.Versions[len(appended.Versions)-1]; last.Version != 4 {
+		t.Fatalf("next version = %d, want 4 after a hole", last.Version)
+	}
+	if _, err := store.DeleteArtifactVersion(created.ID, 1, writeToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeleteArtifactVersion(created.ID, 3, writeToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeleteArtifactVersion(created.ID, 4, writeToken); !errors.Is(err, ErrLastVersion) {
+		t.Fatalf("deleting the only version error = %v, want ErrLastVersion", err)
+	}
+	if file, _, err := store.OpenArtifactVersion(created.ID, 4); err != nil {
+		t.Fatalf("latest version after deletes: %v", err)
+	} else {
+		_ = file.Close()
+	}
+}
+
+func TestMaxVersionsRetentionKeepsNewest(t *testing.T) {
+	root := privateTempDir(t)
+	store, err := New(Config{Root: root, MaxBytes: 16, MaxObjects: 3, MaxVersions: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeToken := []byte("0123456789abcdef")
+	created, err := store.CreateArtifact("report", "md", "", []byte("v1xx"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"v2xx", "v3xx"} {
+		if _, err := store.AddArtifactVersion(created.ID, "report", "md", "", []byte(data), writeToken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := store.GetArtifact(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Versions) != 2 || manifest.Versions[0].Version != 2 || manifest.Versions[1].Version != 3 {
+		t.Fatalf("retained versions = %+v, want v2 and v3", manifest.Versions)
+	}
+	if _, _, err := store.OpenArtifactVersion(created.ID, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pruned version open error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.CreateArtifact("fits", "txt", "", []byte("12345678"), writeToken); err != nil {
+		t.Fatalf("pruned bytes were not released: %v", err)
+	}
+	if _, err := store.CreateArtifact("overflow", "txt", "", []byte("x"), writeToken); !errors.Is(err, ErrQuota) {
+		t.Fatalf("quota after pruning error = %v, want ErrQuota", err)
+	}
+}
+
+func TestSweepExpiredSharesAndArtifacts(t *testing.T) {
+	root := privateTempDir(t)
+	store, err := New(Config{Root: root, MaxBytes: 64, MaxObjects: 10, ShareTTL: time.Hour, ArtifactTTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeToken := []byte("0123456789abcdef")
+	oldShare, err := store.PutShare([]byte("old-share"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshShare, err := store.PutShare([]byte("new-share"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := store.CreateArtifact("old", "md", "", []byte("old-artifact"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(root, "share", oldShare+".blob"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.GetArtifact(artifact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest.UpdatedAt = old
+	if err := writeManifest(filepath.Join(root, "artifacts", artifact.ID), manifest); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.SweepExpired(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Shares != 1 || result.Artifacts != 1 {
+		t.Fatalf("sweep result = %+v, want 1 share and 1 artifact", result)
+	}
+	if _, _, err := store.OpenShare(oldShare); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired share open error = %v, want ErrNotFound", err)
+	}
+	if file, _, err := store.OpenShare(freshShare); err != nil {
+		t.Fatalf("fresh share was swept: %v", err)
+	} else {
+		_ = file.Close()
+	}
+	if _, err := store.GetArtifact(artifact.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired artifact get error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.PutShare(make([]byte, 55)); err != nil {
+		t.Fatalf("swept bytes were not released: %v", err)
+	}
+	if _, err := store.PutShare([]byte("x")); !errors.Is(err, ErrQuota) {
+		t.Fatalf("quota after sweep error = %v, want ErrQuota", err)
+	}
+
+	disabled, err := New(Config{Root: privateTempDir(t), MaxBytes: 100, MaxObjects: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep, err := disabled.PutShare([]byte("keep"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := disabled.SweepExpired(time.Now().Add(240 * time.Hour)); err != nil || result.Shares != 0 {
+		t.Fatalf("disabled TTL sweep result=%+v err=%v, want no-op", result, err)
+	}
+	if file, _, err := disabled.OpenShare(keep); err != nil {
+		t.Fatalf("share swept with TTL disabled: %v", err)
+	} else {
+		_ = file.Close()
+	}
+}
+
+func TestRecoverInterruptedVersionDelete(t *testing.T) {
+	root := privateTempDir(t)
+	writeToken := []byte("0123456789abcdef")
+	store, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.CreateArtifact("report", "md", "", []byte("v1"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddArtifactVersion(manifest.ID, "report", "md", "", []byte("v2"), writeToken); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "artifacts", manifest.ID)
+	// Crash after the blob rename but before the manifest rewrite: restore it.
+	if err := os.Rename(filepath.Join(dir, "v1.blob"), filepath.Join(dir, "v1.blob.deleted")); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file, _, err := reopened.OpenArtifactVersion(manifest.ID, 1); err != nil {
+		t.Fatalf("listed version was not restored: %v", err)
+	} else {
+		_ = file.Close()
+	}
+	if _, err := reopened.PutShare([]byte("x")); !errors.Is(err, ErrQuota) {
+		t.Fatalf("restored blob bytes not counted by recount: %v", err)
+	}
+	// Crash after the manifest rewrite: finish removing the retired blob.
+	manifest, err = reopened.GetArtifact(manifest.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "v1.blob"), filepath.Join(dir, "v1.blob.deleted")); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Versions = manifest.Versions[1:]
+	if err := writeManifest(dir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Root: root, MaxBytes: 4, MaxObjects: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "v1.blob.deleted")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired blob still present: %v", err)
+	}
+}
+
+func TestRecoveryRefusesCorruptManifestWithTrash(t *testing.T) {
+	root := privateTempDir(t)
+	writeToken := []byte("0123456789abcdef")
+	store, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.CreateArtifact("report", "md", "", []byte("v1"), writeToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "artifacts", manifest.ID)
+	if err := os.Rename(filepath.Join(dir, "v1.blob"), filepath.Join(dir, "v1.blob.deleted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Root: root, MaxBytes: 1 << 20, MaxObjects: 10}); err == nil {
+		t.Fatal("New recovered over a corrupt manifest instead of failing closed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "v1.blob.deleted")); err != nil {
+		t.Fatalf("recovery destroyed the recoverable blob: %v", err)
 	}
 }
 
@@ -220,7 +512,7 @@ func privateTempDir(t *testing.T) string {
 }
 
 func TestStatsReportUsageAndLimits(t *testing.T) {
-	store, err := New(privateTempDir(t), 1<<20, 20)
+	store, err := New(Config{Root: privateTempDir(t), MaxBytes: 1 << 20, MaxObjects: 20})
 	if err != nil {
 		t.Fatal(err)
 	}

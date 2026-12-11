@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"omp-artifacts-extension/relay/internal/collabweb"
 	relayserver "omp-artifacts-extension/relay/internal/server"
@@ -254,6 +255,137 @@ func TestGlobalArtifactListIsPaginatedAndPublic(t *testing.T) {
 	}
 }
 
+func TestDeleteShareAndArtifactEndpoints(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{EnableArtifacts: true})
+
+	shareResponse := postBlob(t, s.URL+"/s", bytes.Repeat([]byte{0x61}, 28), nil)
+	if shareResponse.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(shareResponse.Body)
+		t.Fatalf("share upload status=%d body=%s", shareResponse.StatusCode, body)
+	}
+	var shareResult struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(shareResponse.Body).Decode(&shareResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = shareResponse.Body.Close()
+
+	deleted := deleteBlob(t, s.URL+"/s/"+shareResult.ID, nil)
+	if deleted.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(deleted.Body)
+		t.Fatalf("share delete status=%d body=%s", deleted.StatusCode, body)
+	}
+	_ = deleted.Body.Close()
+	if body, status := getBytes(t, s.URL+"/s/"+shareResult.ID+"/raw"); status != http.StatusNotFound {
+		t.Fatalf("deleted share raw status=%d body=%s", status, body)
+	}
+	again := deleteBlob(t, s.URL+"/s/"+shareResult.ID, nil)
+	_ = again.Body.Close()
+	if again.StatusCode != http.StatusNotFound {
+		t.Fatalf("second share delete status=%d, want 404", again.StatusCode)
+	}
+
+	artifactResponse := postBlob(t, s.URL+"/a", bytes.Repeat([]byte{0x62}, 28), map[string]string{
+		"X-Artifact-Title": "delete me", "X-Artifact-Kind": "md",
+	})
+	if artifactResponse.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(artifactResponse.Body)
+		t.Fatalf("artifact upload status=%d body=%s", artifactResponse.StatusCode, body)
+	}
+	var artifactResult struct {
+		ID         string `json:"id"`
+		WriteToken string `json:"writeToken"`
+	}
+	if err := json.NewDecoder(artifactResponse.Body).Decode(&artifactResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = artifactResponse.Body.Close()
+	if artifactResult.ID == "" || artifactResult.WriteToken == "" {
+		t.Fatalf("artifact create result = %+v", artifactResult)
+	}
+
+	unauthenticated := deleteBlob(t, s.URL+"/a/"+artifactResult.ID, nil)
+	_ = unauthenticated.Body.Close()
+	if unauthenticated.StatusCode != http.StatusForbidden {
+		t.Fatalf("artifact delete without token status=%d, want 403", unauthenticated.StatusCode)
+	}
+	wrongToken := deleteBlob(t, s.URL+"/a/"+artifactResult.ID, map[string]string{"X-Artifact-Write-Token": "AAAAAAAAAAAAAAAAAAAAAA"})
+	_ = wrongToken.Body.Close()
+	if wrongToken.StatusCode != http.StatusForbidden {
+		t.Fatalf("artifact delete with wrong token status=%d, want 403", wrongToken.StatusCode)
+	}
+
+	version := putBlob(t, s.URL+"/a/"+artifactResult.ID, bytes.Repeat([]byte{0x63}, 28), map[string]string{
+		"X-Artifact-Title": "delete me", "X-Artifact-Kind": "md", "X-Artifact-Write-Token": artifactResult.WriteToken,
+	})
+	if version.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(version.Body)
+		t.Fatalf("artifact version upload status=%d body=%s", version.StatusCode, body)
+	}
+	_ = version.Body.Close()
+
+	versionDelete := deleteBlob(t, s.URL+"/a/"+artifactResult.ID+"/v/1", map[string]string{"X-Artifact-Write-Token": artifactResult.WriteToken})
+	_ = versionDelete.Body.Close()
+	if versionDelete.StatusCode != http.StatusNoContent {
+		t.Fatalf("artifact version delete status=%d, want 204", versionDelete.StatusCode)
+	}
+	if body, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/v/1/raw"); status != http.StatusNotFound {
+		t.Fatalf("deleted version raw status=%d body=%s", status, body)
+	}
+	lastVersion := deleteBlob(t, s.URL+"/a/"+artifactResult.ID+"/v/2", map[string]string{"X-Artifact-Write-Token": artifactResult.WriteToken})
+	_ = lastVersion.Body.Close()
+	if lastVersion.StatusCode != http.StatusConflict {
+		t.Fatalf("deleting the only version status=%d, want 409", lastVersion.StatusCode)
+	}
+
+	artifactDelete := deleteBlob(t, s.URL+"/a/"+artifactResult.ID, map[string]string{"X-Artifact-Write-Token": artifactResult.WriteToken})
+	_ = artifactDelete.Body.Close()
+	if artifactDelete.StatusCode != http.StatusNoContent {
+		t.Fatalf("artifact delete status=%d, want 204", artifactDelete.StatusCode)
+	}
+	if body, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/meta"); status != http.StatusNotFound {
+		t.Fatalf("deleted artifact meta status=%d body=%s", status, body)
+	}
+}
+
+func TestRetentionSweepExpiresSharesAndArtifacts(t *testing.T) {
+	s := newTestServer(t, relayserver.Config{
+		EnableArtifacts: true,
+		ShareTTL:        40 * time.Millisecond,
+		ArtifactTTL:     40 * time.Millisecond,
+		SweepInterval:   5 * time.Millisecond,
+	})
+	shareResponse := postBlob(t, s.URL+"/s", bytes.Repeat([]byte{0x71}, 28), nil)
+	var shareResult struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(shareResponse.Body).Decode(&shareResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = shareResponse.Body.Close()
+
+	artifactResponse := postBlob(t, s.URL+"/a", bytes.Repeat([]byte{0x72}, 28), map[string]string{
+		"X-Artifact-Title": "expiring", "X-Artifact-Kind": "md",
+	})
+	var artifactResult struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(artifactResponse.Body).Decode(&artifactResult); err != nil {
+		t.Fatal(err)
+	}
+	_ = artifactResponse.Body.Close()
+
+	waitFor(t, 2*time.Second, func() bool {
+		_, status := getBytes(t, s.URL+"/s/"+shareResult.ID+"/raw")
+		return status == http.StatusNotFound
+	})
+	waitFor(t, 2*time.Second, func() bool {
+		_, status := getBytes(t, s.URL+"/a/"+artifactResult.ID+"/meta")
+		return status == http.StatusNotFound
+	})
+}
+
 func TestConfiguredCollabWebRootServed(t *testing.T) {
 	webRoot := filepath.Join(t.TempDir(), "dist")
 	if err := os.MkdirAll(webRoot, 0o700); err != nil {
@@ -365,6 +497,14 @@ func TestUnsafeRelayConfigurationRejected(t *testing.T) {
 	if err == nil {
 		t.Fatal("negative room limit accepted")
 	}
+	_, err = relayserver.New(relayserver.Config{DataDir: t.TempDir(), ShareTTL: -time.Second})
+	if err == nil {
+		t.Fatal("negative share TTL accepted")
+	}
+	_, err = relayserver.New(relayserver.Config{DataDir: t.TempDir(), MaxVersionsPerArtifact: -1})
+	if err == nil {
+		t.Fatal("negative artifact version retention accepted")
+	}
 }
 
 func newTestServer(t *testing.T, config relayserver.Config) *httptest.Server {
@@ -397,6 +537,22 @@ func newTestServer(t *testing.T, config relayserver.Config) *httptest.Server {
 		server.Close()
 	})
 	return server
+}
+
+func deleteBlob(t *testing.T, url string, headers map[string]string) *http.Response {
+	return sendBlob(t, http.MethodDelete, url, nil, headers)
+}
+
+func waitFor(t *testing.T, timeout time.Duration, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %s", timeout)
 }
 
 func postBlob(t *testing.T, url string, data []byte, headers map[string]string) *http.Response {

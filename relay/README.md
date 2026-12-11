@@ -25,7 +25,9 @@ go run -tags relayweb ./cmd/omp-relay
 Defaults: listen on `:7475`; persist encrypted data under `~/.omp/relay`; cap
 session-share uploads at 1,000,000 bytes, artifact versions at 32 MiB, total
 ciphertext at 5 GiB, stored blobs at 100,000, collab rooms at 1,024, and guests
-per room at 256. Use `go build -o omp-relay ./cmd/omp-relay` for a standalone executable.
+per room at 256. Retention is off by default; see [Configuration](#configuration)
+for TTL and version-count limits. Use `go build -o omp-relay ./cmd/omp-relay` for
+a standalone executable.
 
 Configure omp to use it:
 
@@ -53,9 +55,12 @@ for multiple origins).
 | `POST /s` | Store an AES-256-GCM share blob; raw body, `application/octet-stream`; returns `{"id":"…"}` |
 | `GET /s/<id>` | Client-side share viewer; key stays in URL fragment |
 | `GET /s/<id>/raw` | Original encrypted share bytes |
+| `DELETE /s/<id>` | Delete a share; 204 on success, 404 when absent |
 | `GET /a?limit=<1..500>&cursor=<token>` | Global paginated list of public artifact metadata (default page size 100) |
 | `POST /a` | Create an encrypted artifact version; returns id, v1, and a write token |
 | `PUT /a/<id>` | Append an immutable version; requires that artifact's write token |
+| `DELETE /a/<id>` | Delete an artifact and all its versions; requires the write token |
+| `DELETE /a/<id>/v/<n>` | Delete one version; requires the write token; 409 if it is the only version |
 | `GET /a/<id>` | Client-side artifact viewer, latest version |
 | `GET /a/<id>/v/<n>` | Client-side artifact viewer for a version |
 | `GET /a/<id>/meta` | Public artifact manifest (title/kind/size/version metadata) |
@@ -66,6 +71,12 @@ Endpoint namespaces and disk storage are separate: session shares live under
 `<data-dir>/share`, artifacts under `<data-dir>/artifacts`, and collab rooms exist
 only in memory. `--disable-artifacts` disables `/a` without disabling collab or
 `/share`.
+
+Share ids are unguessable 144-bit capability tokens and the relay already serves
+them unauthenticated, so `DELETE /s/<id>` needs no extra token: anyone holding the
+share link can remove it. Artifact mutation always requires `X-Artifact-Write-Token`.
+Deleted bytes are released immediately; version numbers keep increasing after a
+delete, so `v4` can follow `v3` with `v1`/`v2` gone.
 
 ## Observability
 
@@ -214,6 +225,11 @@ token local; a view-only link uses just the 32-byte AES key in its `#` fragment.
 Combining the AES key and write token into a 48-byte full link grants update
 capability to anyone who receives it.
 
+`DELETE /a/<id>` removes the artifact and every version. `DELETE /a/<id>/v/<n>`
+removes one version and returns `409` when it is the only one left; use the
+artifact delete instead. Both require `X-Artifact-Write-Token` and answer `204` on
+success.
+
 The client can form `https://relay.example.com/a/<id>#<base64url-key>` from the
 configured `https://relay.example.com/a` upload base. The viewer decrypts
 in-browser and renders markdown/CSV/JSON/images; HTML is rendered in a sandboxed
@@ -231,6 +247,9 @@ iframe.
 | `--artifact-max-bytes` | `OMP_RELAY_ARTIFACT_MAX_BYTES` | `33554432` |
 | `--storage-max-bytes` | `OMP_RELAY_STORAGE_MAX_BYTES` | `5368709120` |
 | `--storage-max-items` | `OMP_RELAY_STORAGE_MAX_ITEMS` | `100000` |
+| `--max-versions-per-artifact` | `OMP_RELAY_MAX_VERSIONS_PER_ARTIFACT` | `0` (keep all) |
+| `--share-ttl` | `OMP_RELAY_SHARE_TTL` | `0` (disabled) |
+| `--artifact-ttl` | `OMP_RELAY_ARTIFACT_TTL` | `0` (disabled) |
 | `--max-rooms` | `OMP_RELAY_MAX_ROOMS` | `1024` |
 | `--max-guests` | `OMP_RELAY_MAX_GUESTS` | `256` |
 | `--allowed-origins` | `OMP_RELAY_ALLOWED_ORIGINS` | empty (same-origin only) |
@@ -239,8 +258,22 @@ iframe.
 Storage directories are owner-only on POSIX. The process refuses a configured data
 root whose existing permissions expose it to group/other users; run one relay
 process per data root. Uploads have a 30-second body-read deadline plus per-object
-and aggregate size/item limits. Configure TLS and operator-managed backups/retention
-before exposing the relay publicly; this initial version has no TTL/expiry job.
+and aggregate size/item limits.
+
+Retention is optional and off by default:
+
+- `--share-ttl` deletes stored shares once their upload is older than the duration.
+- `--artifact-ttl` deletes an artifact, including every version, once its last
+  update is older than the duration.
+- `--max-versions-per-artifact` prunes the oldest versions on append so churn
+  cannot fill the quota. The latest version is always kept.
+
+TTL flags take Go durations with explicit units, for example `--share-ttl=720h`;
+a bare number is rejected. A sweep goroutine runs at one tenth of the shortest
+configured TTL, between once a second and once an hour; it frees quota as it
+deletes. Restarts recount disk usage, finish any interrupted version delete, and
+expose an artifact directory left by an interrupted create to `DELETE /a/<id>`.
+Configure TLS and operator-managed backups before exposing the relay publicly.
 
 ## Tests
 

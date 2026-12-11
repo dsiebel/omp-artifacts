@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"omp-artifacts-extension/relay/internal/server"
 )
@@ -34,6 +35,9 @@ func main() {
 	artifactMax := flag.Int64("artifact-max-bytes", envInt64("OMP_RELAY_ARTIFACT_MAX_BYTES", 32<<20), "maximum encrypted artifact version size")
 	storageMax := flag.Int64("storage-max-bytes", envInt64("OMP_RELAY_STORAGE_MAX_BYTES", 5<<30), "maximum total stored ciphertext bytes across /s and /a")
 	storageItems := flag.Int64("storage-max-items", envInt64("OMP_RELAY_STORAGE_MAX_ITEMS", 100_000), "maximum stored blobs across /s and /a")
+	maxVersions := flag.Int64("max-versions-per-artifact", envNonNegativeInt64("OMP_RELAY_MAX_VERSIONS_PER_ARTIFACT", 0), "retain at most this many versions per artifact (0 keeps all)")
+	shareTTL := flag.Duration("share-ttl", envDuration("OMP_RELAY_SHARE_TTL", 0), "delete stored shares older than this duration, e.g. 720h (0 disables)")
+	artifactTTL := flag.Duration("artifact-ttl", envDuration("OMP_RELAY_ARTIFACT_TTL", 0), "delete artifacts not updated within this duration (0 disables)")
 	maxRooms := flag.Int("max-rooms", int(envInt64("OMP_RELAY_MAX_ROOMS", 1024)), "maximum simultaneous collab rooms")
 	maxGuests := flag.Int("max-guests", int(envInt64("OMP_RELAY_MAX_GUESTS", 256)), "maximum concurrent guests per collab room")
 	origins := flag.String("allowed-origins", os.Getenv("OMP_RELAY_ALLOWED_ORIGINS"), "comma-separated additional browser Origin hosts or scheme://host values")
@@ -42,19 +46,22 @@ func main() {
 
 	allowedOrigins := splitNonEmpty(*origins)
 	relay, err := server.New(server.Config{
-		ListenAddr:       *listen,
-		DataDir:          expandHome(*dataDir, home),
-		WebRoot:          expandHome(*webRoot, home),
-		TLSCert:          expandHome(*tlsCert, home),
-		TLSKey:           expandHome(*tlsKey, home),
-		ShareMaxBytes:    *shareMax,
-		ArtifactMaxBytes: *artifactMax,
-		StorageMaxBytes:  *storageMax,
-		StorageMaxItems:  *storageItems,
-		MaxRooms:         *maxRooms,
-		MaxGuests:        *maxGuests,
-		AllowedOrigins:   allowedOrigins,
-		EnableArtifacts:  !*disableArtifacts,
+		ListenAddr:             *listen,
+		DataDir:                expandHome(*dataDir, home),
+		WebRoot:                expandHome(*webRoot, home),
+		TLSCert:                expandHome(*tlsCert, home),
+		TLSKey:                 expandHome(*tlsKey, home),
+		ShareMaxBytes:          *shareMax,
+		ArtifactMaxBytes:       *artifactMax,
+		StorageMaxBytes:        *storageMax,
+		StorageMaxItems:        *storageItems,
+		MaxVersionsPerArtifact: *maxVersions,
+		ShareTTL:               *shareTTL,
+		ArtifactTTL:            *artifactTTL,
+		MaxRooms:               *maxRooms,
+		MaxGuests:              *maxGuests,
+		AllowedOrigins:         allowedOrigins,
+		EnableArtifacts:        !*disableArtifacts,
 	})
 	if err != nil {
 		log.Fatalf("configure relay: %v", err)
@@ -68,7 +75,7 @@ func main() {
 		log.Printf("warning: serving without TLS; remote browser clients require HTTPS/WSS (use a TLS reverse proxy or --tls-cert/--tls-key)")
 	}
 	log.Printf("omp relay listening on %s; data directory %s", *listen, expandHome(*dataDir, home))
-	log.Printf("endpoints: /r/<roomId>?role=host|guest, POST|GET /s[/<id>], POST|GET /a[/<id>]")
+	log.Printf("endpoints: /r/<roomId>?role=host|guest, POST|GET|DELETE /s[/<id>], POST|PUT|GET|DELETE /a[/<id>]")
 	select {
 	case <-ctx.Done():
 		relay.Shutdown()
@@ -93,6 +100,30 @@ func envInt64(key string, fallback int64) int64 {
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || parsed <= 0 {
+		log.Fatalf("invalid %s value %q", key, value)
+	}
+	return parsed
+}
+
+func envNonNegativeInt64(key string, fallback int64) int64 {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed < 0 {
+		log.Fatalf("invalid %s value %q", key, value)
+	}
+	return parsed
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil || parsed < 0 {
 		log.Fatalf("invalid %s value %q", key, value)
 	}
 	return parsed
