@@ -6,6 +6,10 @@ or document payloads.
 
 ## Run
 
+Prebuilt binaries for Linux, macOS, and Windows (`amd64`, `arm64`) are attached
+to each [release](https://github.com/dsiebel/omp-artifacts/releases). To build
+from source:
+
 ```sh
 cd relay
 go run ./cmd/omp-relay

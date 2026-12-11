@@ -38,6 +38,22 @@ Register the extension once: an installed plugin package, a `config.yml`
 absolute paths that each register the same tools. Remove the old per-user
 `~/.omp/agent/extensions/artifacts.ts` when switching to the package.
 
+## Releases
+
+Releases follow [conventional commits](https://www.conventionalcommits.org) and
+are automated with release-please. A `feat`, `fix`, or breaking-change commit on
+`main` updates the release pull request; merging that pull request tags
+`vX.Y.Z` and publishes the release.
+
+Each release attaches prebuilt `omp-relay` binaries for Linux, macOS, and Windows
+(`amd64` and `arm64`) plus `checksums.txt` to the
+[releases page](https://github.com/dsiebel/omp-artifacts/releases). Install the
+extension from the same tag:
+
+```sh
+omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
+```
+
 ## Capabilities
 
 ### Agent tools
