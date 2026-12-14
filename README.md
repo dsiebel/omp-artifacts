@@ -66,12 +66,19 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
 - `artifacts` — list/get from the same configured backend; remote list shows public
   relay metadata, while remote get decrypts artifacts this installation can access.
 
-### Commands
+### Command
 
-- `/publish <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]`
-- `/artifacts list [--limit N] [--cursor C]` lists the configured backend.
-  `/artifacts open <id>` opens a local artifact or one published by this installation.
-  `/artifacts serve` and `/artifacts stop` manage the local viewer.
+`/artifact` is the single artifact command. Bare source argument publishes to the
+configured relay (local preview store when none is configured); subcommands manage
+and open artifacts:
+
+- `/artifact <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]`
+  (or `/artifact publish <source> …`)
+- `/artifact list [--limit N] [--cursor C]` lists the configured backend.
+- `/artifact open [id]` opens a local artifact or one published by this installation.
+- `/artifact serve` and `/artifact stop` manage the local viewer.
+
+A source named like a subcommand needs a path prefix, e.g. `./list`.
 
 ### Storage and viewer
 
@@ -111,13 +118,13 @@ under `~/.omp/artifacts/.remote/`; those credentials are not included in the
 returned viewer link. The relay returns random ids, so pass the remote id to add a
 version.
 
-`/artifacts list` lists the configured backend. Remote listing exposes global
+`/artifact list` lists the configured backend. Remote listing exposes global
 metadata (titles, kinds, notes, and version history) to all relay clients; content
 remains encrypted. Remote `get` can decrypt an id published by this installation,
 or a supplied viewer link. Decrypted remote files are cached under
 `.remote-cache/` for ordinary `read`, `grep`, and other agent tools. A remote link
 with only its 32-byte key is view-only; the local write token is required for
-version updates. `/artifacts open <id>` opens a remote artifact only when this
+version updates. `/artifact open <id>` opens a remote artifact only when this
 installation has its viewing key. The `serve` and `stop` subcommands continue to
 manage the local viewer.
 

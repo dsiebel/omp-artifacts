@@ -2,8 +2,8 @@
  * omp artifacts — local-first published documents (reports, markdown, HTML, SVG, CSV, images).
  *
  * Tools:    `publish` (create/new version), `artifacts` (list/get).
- * Commands: /publish <path|local://name> [--title T] [--kind K] [--id slug] [--note N] [--update]
- *           /artifacts [open [id]|list|serve|stop]
+ * Command:  /artifact <path|local://name> [--title T] [--kind K] [--id slug] [--note N] [--update]
+ *           /artifact [list [--limit N] [--cursor C]|open [id]|serve|stop]
  * Store:    ~/.omp/artifacts/<id>/{manifest.json, v<n>.<ext>}  (OMP_ARTIFACTS_DIR overrides)
  * Viewer:   http://127.0.0.1:7490 (OMP_ARTIFACTS_PORT overrides), bound in-process,
  *           reused across concurrent omp sessions; dies with the last omp process.
@@ -393,7 +393,7 @@ function indexHtml(list: ArtifactManifest[], root: string, host: string): string
 		.join("\n");
 	const body = `<h1>omp artifacts</h1>
 <p class="meta">${list.length} artifact${list.length === 1 ? "" : "s"}</p>
-${list.length ? `<table><thead><tr><th>Title</th><th>Id</th><th>Kind</th><th>Latest</th><th>Updated</th><th>Size</th></tr></thead><tbody>\n${rows}\n</tbody></table>` : "<p class='dim'>No artifacts yet. Publish one with the omp <code>publish</code> tool or <code>/publish</code>.</p>"}
+${list.length ? `<table><thead><tr><th>Title</th><th>Id</th><th>Kind</th><th>Latest</th><th>Updated</th><th>Size</th></tr></thead><tbody>\n${rows}\n</tbody></table>` : "<p class='dim'>No artifacts yet. Publish one with the omp <code>publish</code> tool or <code>/artifact</code>.</p>"}
 <footer>store: <code>${escapeHtml(root)}</code> &middot; serving on <code>${escapeHtml(host)}</code> &middot; JSON: <a href="/api/artifacts">/api/artifacts</a></footer>`;
 	return page("omp artifacts", body);
 }
@@ -1026,7 +1026,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					const text =
 						lines.join("\n") +
 						`\nStore: ${ROOT}` +
-						(up ? `\nViewer: ${VIEWER_BASE}` : "\nViewer not running — start it with /artifacts serve");
+						(up ? `\nViewer: ${VIEWER_BASE}` : "\nViewer not running — start it with /artifact serve");
 					return { content: [{ type: "text", text }], details: { destination: "local", count: list.length } };
 				}
 				if (action === "get") {
@@ -1080,49 +1080,18 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerCommand("publish", {
-		description: "Publish a file using the configured backend: /publish <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]",
-		handler: async (args: string, ctx: CtxLike) => {
-			const { pos, flags } = parseCommandArgs(args ?? "");
-			const source = pos[0];
-			if (!source) {
-				ctx.ui?.notify(
-					"Usage: /publish <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]",
-					"info",
-				);
-				return;
-			}
-			const title =
-				typeof flags.title === "string" && flags.title.trim()
-					? flags.title
-					: basename(source).replace(/\.[^.]+$/, "") || "Untitled";
-			try {
-				rejectBackendOverride(flags);
-				const out = await publishCore(
-					{
-						title,
-						source,
-						...(typeof flags.kind === "string" ? { kind: flags.kind } : {}),
-						...(typeof flags.id === "string" ? { id: flags.id } : {}),
-						...(typeof flags.note === "string" ? { note: flags.note } : {}),
-						...(flags.update === true ? { update: true } : {}),
-					},
-					ctx,
-					relayBase(pi),
-				);
-				ctx.ui?.notify(out.text, "info");
-				if (out.url && ctx.mode === "tui") openBrowser(out.url);
-			} catch (err) {
-				ctx.ui?.notify(`Error: ${errMessage(err)}`, "info");
-			}
-		},
-	});
+	const ARTIFACT_USAGE =
+		"Usage: /artifact <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]\n" +
+		"       /artifact list [--limit N] [--cursor C]\n" +
+		"       /artifact open [id]\n" +
+		"       /artifact serve | stop";
 
-	pi.registerCommand("artifacts", {
-		description: "Artifacts: /artifacts [open [id]|list [--limit N] [--cursor C]|serve|stop]",
+	pi.registerCommand("artifact", {
+		description:
+			"Publish to the configured relay (local preview when none is configured), or list/open/manage artifacts",
 		handler: async (args: string, ctx: CtxLike) => {
 			const { pos, flags } = parseCommandArgs(args ?? "");
-			const sub = (pos[0] ?? "open").toLowerCase();
+			const sub = (pos[0] ?? "").toLowerCase();
 			const notify = (message: string) => ctx.ui?.notify(message, "info");
 			try {
 				rejectBackendOverride(flags);
@@ -1160,7 +1129,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					const id = pos[1];
 					const base = relayBase(pi);
 					if (base) {
-						if (!id) throw new ArtifactError("/artifacts open <remote-id> requires an id when the remote backend is configured");
+						if (!id) throw new ArtifactError("/artifact open <remote-id> requires an id when the remote backend is configured");
 						const remoteState = await loadRemoteState(ROOT, base, id);
 						if (!remoteState) throw new ArtifactError(`no locally saved view key for remote artifact ${id}; use the artifacts tool with its viewer link`);
 						const url = remoteViewerURL(base, id, remoteState.key);
@@ -1169,7 +1138,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 						return;
 					}
 					if (id && !(await store.get(id).catch(() => undefined))) {
-						notify(`No artifact "${id}" — try /artifacts list`);
+						notify(`No artifact "${id}" — try /artifact list`);
 						return;
 					}
 					const r = await ensureServer();
@@ -1182,7 +1151,29 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					else notify(url);
 					return;
 				}
-				notify("Usage: /artifacts [open [id]|list [--limit N] [--cursor C]|serve|stop]");
+				const source = sub === "publish" ? pos[1] : pos[0];
+				if (!source) {
+					notify(ARTIFACT_USAGE);
+					return;
+				}
+				const title =
+					typeof flags.title === "string" && flags.title.trim()
+						? flags.title
+						: basename(source).replace(/\.[^.]+$/, "") || "Untitled";
+				const out = await publishCore(
+					{
+						title,
+						source,
+						...(typeof flags.kind === "string" ? { kind: flags.kind } : {}),
+						...(typeof flags.id === "string" ? { id: flags.id } : {}),
+						...(typeof flags.note === "string" ? { note: flags.note } : {}),
+						...(flags.update === true ? { update: true } : {}),
+					},
+					ctx,
+					relayBase(pi),
+				);
+				notify(out.text);
+				if (out.url && ctx.mode === "tui") openBrowser(out.url);
 			} catch (err) {
 				notify(`Error: ${errMessage(err)}`);
 			}
