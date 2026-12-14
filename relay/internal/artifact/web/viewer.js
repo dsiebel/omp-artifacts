@@ -1,15 +1,10 @@
 /*
- * Shared artifact viewer application. Both the relay (embedded and served at
- * /a/viewer.js) and the local extension serve this file, so publishing locally
- * previews exactly what a shared relay artifact looks like.
- *
- * Encrypted mode (relay): /raw serves ciphertext; the AES-GCM key is in the URL
- * fragment and decryption happens here. Plaintext mode (local preview) is
- * selected by <meta name="artifact-mode" content="plaintext">.
+ * Artifact viewer application, served by the relay at /a/viewer.js. /raw serves
+ * ciphertext; the AES-GCM key is in the URL fragment and decryption happens here.
+ * The extension no longer serves a viewer: run the relay locally to preview.
  */
 (() => {
   "use strict";
-  const plaintext = document.querySelector('meta[name="artifact-mode"]')?.content === "plaintext";
   const status = document.getElementById("status");
   const content = document.getElementById("content");
   const source = document.getElementById("source");
@@ -141,8 +136,7 @@
     row("created", fmtDate(entry.createdAt));
     if (entry.note) row("note", entry.note);
     row("versions", versions.length + (versions.length === 1 ? " version" : " versions"));
-    if (plaintext) row("storage", "Plaintext files on this machine. This is the shared viewer previewing a local artifact; shared relay artifacts are encrypted end to end.");
-    else row("encryption", "Encrypted before upload. The relay stores ciphertext only; the key stays in this URL fragment.");
+    row("encryption", "Encrypted before upload. The relay stores ciphertext only; the key stays in this URL fragment.");
   }
   function setupMenu() {
     const menu = document.getElementById("menu");
@@ -180,12 +174,9 @@
     const route = /^\/a\/([A-Za-z0-9_-]{1,64})(?:\/v\/(\d+))?\/?$/.exec(location.pathname);
     if (!route) throw new Error("Expected an /a/<id> artifact URL.");
     const id = route[1], requested = route[2] ? Number(route[2]) : null;
-    let encryptionKey;
-    if (!plaintext) {
-      const keyBytes = base64url(location.hash.slice(1));
-      if (keyBytes.byteLength !== 32 && keyBytes.byteLength !== 48) throw new Error("Artifact key must decode to 32 (view) or 48 (full) bytes.");
-      encryptionKey = keyBytes.subarray(0, 32);
-    }
+    const keyBytes = base64url(location.hash.slice(1));
+    if (keyBytes.byteLength !== 32 && keyBytes.byteLength !== 48) throw new Error("Artifact key must decode to 32 (view) or 48 (full) bytes.");
+    const encryptionKey = keyBytes.subarray(0, 32);
     const metaResponse = await fetch("/a/" + id + "/meta", { cache: "no-store" });
     if (!metaResponse.ok) throw new Error("Artifact metadata fetch failed: HTTP " + metaResponse.status);
     const manifest = await metaResponse.json();
@@ -213,15 +204,11 @@
     const response = await fetch(rawPath, { cache: "no-store" });
     if (!response.ok) throw new Error("Artifact fetch failed: HTTP " + response.status);
     const sealed = new Uint8Array(await response.arrayBuffer());
+    if (sealed.byteLength <= 12) throw new Error("Encrypted artifact is truncated.");
+    const key = await crypto.subtle.importKey("raw", encryptionKey, "AES-GCM", false, ["decrypt"]);
     let bytes;
-    if (plaintext) {
-      bytes = sealed;
-    } else {
-      if (sealed.byteLength <= 12) throw new Error("Encrypted artifact is truncated.");
-      const key = await crypto.subtle.importKey("raw", encryptionKey, "AES-GCM", false, ["decrypt"]);
-      try { bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12))); }
-      catch { throw new Error("Decryption failed: wrong or corrupted artifact key."); }
-    }
+    try { bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12))); }
+    catch { throw new Error("Decryption failed: wrong or corrupted artifact key."); }
     const text = new TextDecoder().decode(bytes);
 
     render(kind, title, text, bytes);
@@ -229,7 +216,7 @@
 
     const raw = document.getElementById("raw");
     const filename = title.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 80) || id;
-    raw.href = plaintext ? rawPath : URL.createObjectURL(new Blob([bytes], { type: mime[kind] || "application/octet-stream" }));
+    raw.href = URL.createObjectURL(new Blob([bytes], { type: mime[kind] || "application/octet-stream" }));
     raw.download = filename + "." + (ext[kind] || "bin");
     raw.textContent = "download";
     raw.hidden = false;

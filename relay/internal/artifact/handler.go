@@ -22,15 +22,9 @@ import (
 //go:embed web/viewer.html web/chrome.css web/viewer.js
 var pages embed.FS
 
-// The viewer page, its stylesheet, and its application (web/viewer.js) are shared
-// with the local extension (src/index.ts), which serves the same files over
-// loopback so local publishes preview the shared viewer. The relay inlines the
-// stylesheet and selects encrypted mode; the extension inlines the stylesheet and
-// injects the plaintext-mode marker.
-var (
-	chromeMarker = []byte("/*{{chrome}}*/")
-	modeMarker   = []byte("<!--{{mode}}-->")
-)
+// The viewer page inlines its stylesheet and loads web/viewer.js, both served
+// from the embedded filesystem; the extension has no local viewer.
+var chromeMarker = []byte("/*{{chrome}}*/")
 
 func viewerPage() ([]byte, error) {
 	page, err := pages.ReadFile("web/viewer.html")
@@ -40,15 +34,11 @@ func viewerPage() ([]byte, error) {
 	if !bytes.Contains(page, chromeMarker) {
 		return nil, errors.New("viewer.html is missing the shared chrome stylesheet marker")
 	}
-	if !bytes.Contains(page, modeMarker) {
-		return nil, errors.New("viewer.html is missing the viewer mode marker")
-	}
 	chrome, err := pages.ReadFile("web/chrome.css")
 	if err != nil {
 		return nil, err
 	}
-	page = bytes.Replace(page, chromeMarker, chrome, 1)
-	return bytes.Replace(page, modeMarker, nil, 1), nil
+	return bytes.Replace(page, chromeMarker, chrome, 1), nil
 }
 
 var allowedKinds = map[string]struct{}{

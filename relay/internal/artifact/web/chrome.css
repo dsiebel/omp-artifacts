@@ -1,7 +1,5 @@
-/* Shared chrome for the artifact viewers.
-   The relay inlines this file into viewer.html; the local extension
-   (src/index.ts) reads it from this path at runtime. Keep the top-bar markup and
-   class names identical in both viewers when editing either side. */
+/* Chrome for the relay artifact viewer. The relay inlines this file into
+   viewer.html at request time. */
 :root{color-scheme:light dark;--bar-h:44px;--bg:#fff;--fg:#1a1a1a;--muted:#6b7280;--line:#e5e7eb;--panel:#f5f7fa;--code:#f6f8fa;--accent:#0969da;--badge:#eef2ff;--shadow:0 10px 30px rgba(15,23,42,.16)}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1116;--fg:#e6e8eb;--muted:#8b949e;--line:#21262d;--panel:#161b22;--code:#161b22;--accent:#58a6ff;--badge:#1c2333;--shadow:0 10px 30px rgba(0,0,0,.55)}}
 *{box-sizing:border-box}

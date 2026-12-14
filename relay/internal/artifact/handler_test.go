@@ -11,8 +11,8 @@ func TestViewerPageInlinesSharedChrome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("viewerPage: %v", err)
 	}
-	if bytes.Contains(page, chromeMarker) || bytes.Contains(page, modeMarker) {
-		t.Fatal("viewer page markers were not replaced")
+	if bytes.Contains(page, chromeMarker) {
+		t.Fatal("viewer page chrome marker was not replaced")
 	}
 	for _, want := range []string{
 		`class="topbar"`,
@@ -34,7 +34,7 @@ func TestViewerScriptServesSharedClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read viewer.js: %v", err)
 	}
-	for _, want := range []string{"AES-GCM", `name="artifact-mode"`, "/meta", "srcdoc"} {
+	for _, want := range []string{"AES-GCM", "/meta", "srcdoc"} {
 		if !strings.Contains(string(script), want) {
 			t.Fatalf("viewer.js does not contain %q", want)
 		}
