@@ -124,8 +124,12 @@ func TestHealthShareAndArtifactEndpoints(t *testing.T) {
 		t.Fatalf("artifact metadata = %+v", manifest)
 	}
 	artifactPage, status := getBytes(t, s.URL+"/a/"+artifactResult.ID)
-	if status != http.StatusOK || !bytes.Contains(artifactPage, []byte("AES-GCM")) {
-		t.Fatalf("artifact viewer missing decrypt client, status=%d", status)
+	if status != http.StatusOK || !bytes.Contains(artifactPage, []byte(`src="/a/viewer.js"`)) || !bytes.Contains(artifactPage, []byte("class=\"topbar\"")) {
+		t.Fatalf("artifact viewer missing shared viewer shell, status=%d", status)
+	}
+	viewerScript, status := getBytes(t, s.URL+"/a/viewer.js")
+	if status != http.StatusOK || !bytes.Contains(viewerScript, []byte("AES-GCM")) {
+		t.Fatalf("artifact viewer client missing decrypt path, status=%d", status)
 	}
 
 	badToken := putBlob(t, s.URL+"/a/"+artifactResult.ID, bytes.Repeat([]byte{0}, 65), map[string]string{

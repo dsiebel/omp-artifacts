@@ -19,12 +19,18 @@ import (
 	"omp-artifacts-extension/relay/internal/httpbody"
 )
 
-//go:embed web/viewer.html web/chrome.css
+//go:embed web/viewer.html web/chrome.css web/viewer.js
 var pages embed.FS
 
-// web/chrome.css is shared with the local extension viewer (src/index.ts); the
-// viewer inlines it here so both hosts render the same top bar and layout.
-var chromeMarker = []byte("/*{{chrome}}*/")
+// The viewer page, its stylesheet, and its application (web/viewer.js) are shared
+// with the local extension (src/index.ts), which serves the same files over
+// loopback so local publishes preview the shared viewer. The relay inlines the
+// stylesheet and selects encrypted mode; the extension inlines the stylesheet and
+// injects the plaintext-mode marker.
+var (
+	chromeMarker = []byte("/*{{chrome}}*/")
+	modeMarker   = []byte("<!--{{mode}}-->")
+)
 
 func viewerPage() ([]byte, error) {
 	page, err := pages.ReadFile("web/viewer.html")
@@ -34,11 +40,15 @@ func viewerPage() ([]byte, error) {
 	if !bytes.Contains(page, chromeMarker) {
 		return nil, errors.New("viewer.html is missing the shared chrome stylesheet marker")
 	}
+	if !bytes.Contains(page, modeMarker) {
+		return nil, errors.New("viewer.html is missing the viewer mode marker")
+	}
 	chrome, err := pages.ReadFile("web/chrome.css")
 	if err != nil {
 		return nil, err
 	}
-	return bytes.Replace(page, chromeMarker, chrome, 1), nil
+	page = bytes.Replace(page, chromeMarker, chrome, 1)
+	return bytes.Replace(page, modeMarker, nil, 1), nil
 }
 
 var allowedKinds = map[string]struct{}{
@@ -62,6 +72,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /a/{id}", h.addVersion)
 	mux.HandleFunc("DELETE /a/{id}", h.remove)
 	mux.HandleFunc("DELETE /a/{id}/v/{version}", h.removeVersion)
+	mux.HandleFunc("GET /a/viewer.js", h.viewerScript)
 	mux.HandleFunc("GET /a/{id}/meta", h.metadata)
 	mux.HandleFunc("GET /a/{id}/raw", h.rawLatest)
 	mux.HandleFunc("GET /a/{id}/v/{version}/raw", h.rawVersion)
@@ -276,6 +287,20 @@ func (h *Handler) rawVersionNumber(w http.ResponseWriter, r *http.Request, id st
 	}
 }
 
+func (h *Handler) viewerScript(w http.ResponseWriter, r *http.Request) {
+	script, err := pages.ReadFile("web/viewer.js")
+	if err != nil {
+		http.Error(w, "artifact viewer unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(script)
+	}
+}
+
 func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 	manifest, err := h.store.GetArtifact(r.PathValue("id"))
 	if err != nil {
@@ -299,7 +324,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(page)
 }

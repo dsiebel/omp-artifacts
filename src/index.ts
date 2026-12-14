@@ -15,7 +15,6 @@
  */
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync, type Dirent } from "node:fs";
-import { randomBytes } from "node:crypto";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Server } from "bun";
@@ -124,7 +123,6 @@ const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const REMOTE_ID_RE = /^[A-Za-z0-9_-]{10,64}$/;
 const MAX_VERSION_BYTES = 32 * 1024 * 1024;
 const MAX_INLINE_BYTES = 2 * 1024 * 1024;
-const MAX_RENDER_CHARS = 1_000_000;
 const MAX_GET_INLINE = 64 * 1024;
 
 export class ArtifactError extends Error {}
@@ -368,187 +366,6 @@ export class ArtifactStore {
 
 export const store = new ArtifactStore(ROOT);
 
-// ---------------------------------------------------------------- markdown
-
-function safeUrl(url: string, isImage: boolean): string | null {
-	const u = url.trim();
-	if (/^(https?:|mailto:)/i.test(u)) return u;
-	if (u.startsWith("#") || u.startsWith("/")) return u;
-	if (/^[a-z0-9._~-]+(\/[^\s]*)?$/i.test(u)) return u; // relative
-	if (isImage && /^data:image\//i.test(u)) return u;
-	return null;
-}
-
-function inlineMd(escaped: string): string {
-	let out = escaped;
-	// inline code first so markup inside it is not transformed
-	out = out.replace(/`([^`]+)`/g, (_m, code: string) => `<code>${code}</code>`);
-	out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string, url: string) => {
-		const u = safeUrl(url, true);
-		return u ? `<img alt="${alt}" src="${u}">` : escapeHtml(`![${alt}](${url})`);
-	});
-	out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, text: string, url: string) => {
-		const u = safeUrl(url, false);
-		return u ? `<a href="${u}">${text}</a>` : `${text} (${escapeHtml(url)})`;
-	});
-	out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-	out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-	out = out.replace(/(^|[^\w*])\*([^*\s][^*]*?)\*(?![\w*])/g, "$1<em>$2</em>");
-	out = out.replace(/(^|[^\w_])_([^_\s][^_]*?)_(?![\w_])/g, "$1<em>$2</em>");
-	return out;
-}
-
-const TABLE_SEP = /^\s*\|?\s*:?-{2,}[-\s:|]*\|/;
-
-export function markdownToHtml(src: string): string {
-	const lines = src.replaceAll("\r\n", "\n").split("\n");
-	const out: string[] = [];
-	let para: string[] = [];
-	const flushPara = () => {
-		if (para.length) {
-			out.push(`<p>${inlineMd(escapeHtml(para.join("\n")))}</p>`);
-			para = [];
-		}
-	};
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		const fence = /^```(\w*)\s*$/.exec(line);
-		if (fence) {
-			flushPara();
-			const lang = fence[1] ? ` class="lang-${escapeHtml(fence[1])}"` : "";
-			const buf: string[] = [];
-			i++;
-			for (; i < lines.length && !/^```\s*$/.test(lines[i]); i++) buf.push(lines[i]);
-			out.push(`<pre><code${lang}>${escapeHtml(buf.join("\n"))}</code></pre>`);
-			continue;
-		}
-		const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
-		if (h) {
-			flushPara();
-			const n = h[1].length;
-			out.push(`<h${n}>${inlineMd(escapeHtml(h[2]))}</h${n}>`);
-			continue;
-		}
-		if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
-			flushPara();
-			out.push("<hr>");
-			continue;
-		}
-		if (line.includes("|") && i + 1 < lines.length && TABLE_SEP.test(lines[i + 1])) {
-			flushPara();
-			const cells = (l: string) =>
-				l
-					.replace(/^\s*\|/, "")
-					.replace(/\|\s*$/, "")
-					.split("|")
-					.map((c) => c.trim());
-			const head = cells(line);
-			i += 2; // skip separator
-			const rows: string[][] = [];
-			for (; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) {
-				rows.push(cells(lines[i]));
-			}
-			i--;
-			out.push(
-				"<table><thead><tr>" + head.map((c) => `<th>${inlineMd(escapeHtml(c))}</th>`).join("") + "</tr></thead>",
-			);
-			out.push(
-				"<tbody>" +
-					rows
-						.map((r) => "<tr>" + r.map((c) => `<td>${inlineMd(escapeHtml(c))}</td>`).join("") + "</tr>")
-						.join("") +
-					"</tbody></table>",
-			);
-			continue;
-		}
-		if (/^\s*[-*+]\s+/.test(line)) {
-			flushPara();
-			const items: string[] = [];
-			for (; i < lines.length && /^\s*[-*+]\s+/.test(lines[i]); i++) {
-				items.push(`<li>${inlineMd(escapeHtml(lines[i].replace(/^\s*[-*+]\s+/, "")))}</li>`);
-			}
-			i--;
-			out.push(`<ul>${items.join("")}</ul>`);
-			continue;
-		}
-		if (/^\s*\d+[.)]\s+/.test(line)) {
-			flushPara();
-			const items: string[] = [];
-			for (; i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i]); i++) {
-				items.push(`<li>${inlineMd(escapeHtml(lines[i].replace(/^\s*\d+[.)]\s+/, "")))}</li>`);
-			}
-			i--;
-			out.push(`<ol>${items.join("")}</ol>`);
-			continue;
-		}
-		if (/^\s*>\s?/.test(line)) {
-			flushPara();
-			const buf: string[] = [];
-			for (; i < lines.length && /^\s*>\s?/.test(lines[i]); i++) {
-				buf.push(lines[i].replace(/^\s*>\s?/, ""));
-			}
-			i--;
-			out.push(`<blockquote><p>${inlineMd(escapeHtml(buf.join("\n")))}</p></blockquote>`);
-			continue;
-		}
-		if (!line.trim()) {
-			flushPara();
-			continue;
-		}
-		para.push(line);
-	}
-	flushPara();
-	return out.join("\n");
-}
-
-// ---------------------------------------------------------------- csv
-
-export function csvToHtmlTable(src: string): string {
-	const rows = parseCsv(src, 2000);
-	if (!rows.length) return "<p class='dim'>empty csv</p>";
-	const [head, ...body] = rows;
-	const th = head.map((c) => `<th>${escapeHtml(c)}</th>`).join("");
-	const trs = body
-		.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`)
-		.join("\n");
-	return `<table><thead><tr>${th}</tr></thead><tbody>\n${trs}\n</tbody></table>`;
-}
-
-function parseCsv(src: string, maxRows: number): string[][] {
-	const rows: string[][] = [];
-	let row: string[] = [];
-	let cell = "";
-	let quoted = false;
-	const s = src.replaceAll("\r\n", "\n");
-	for (let i = 0; i < s.length; i++) {
-		const ch = s[i];
-		if (quoted) {
-			if (ch === '"') {
-				if (s[i + 1] === '"') {
-					cell += '"';
-					i++;
-				} else quoted = false;
-			} else cell += ch;
-		} else if (ch === '"') {
-			quoted = true;
-		} else if (ch === ",") {
-			row.push(cell);
-			cell = "";
-		} else if (ch === "\n") {
-			row.push(cell);
-			rows.push(row.slice(0, 200));
-			row = [];
-			cell = "";
-			if (rows.length >= maxRows) break;
-		} else cell += ch;
-	}
-	if (cell || row.length) {
-		row.push(cell);
-		rows.push(row.slice(0, 200));
-	}
-	return rows;
-}
-
 // ---------------------------------------------------------------- pages
 
 // One shared chrome stylesheet for both viewers: the relay inlines the same file
@@ -563,7 +380,7 @@ function chromeCss(): string {
 const LOCAL_CSS = `body{padding:2rem 1rem}main{max-width:56rem;margin:0 auto}h1{font-size:1.6rem;border-bottom:1px solid var(--line);padding-bottom:.4rem}.meta{color:var(--muted);font-size:.9rem;margin:.2rem 0 1rem}footer{margin-top:2rem;border-top:1px solid var(--line);padding-top:.6rem;color:var(--muted);font-size:.85rem}`;
 
 function page(title: string, body: string): string {
-	// index/not-found skeleton; viewer pages carry a nonce-bound script, so they use viewerHtml
+	// index/not-found skeleton; artifact pages use the shared relay viewer
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>${chromeCss()}${LOCAL_CSS}</style></head><body><main>${body}</main></body></html>`;
 }
 
@@ -581,154 +398,55 @@ ${list.length ? `<table><thead><tr><th>Title</th><th>Id</th><th>Kind</th><th>Lat
 	return page("omp artifacts", body);
 }
 
-// Viewer chrome: the bar markup mirrors relay/internal/artifact/web/viewer.html and
-// both viewers load the same chrome.css; keep the structure and class names in sync.
-const VIEWER_SCRIPT = `(() => {
-  const menu = document.getElementById("menu");
-  const wide = window.matchMedia("(min-width: 641px)");
-  const sync = () => { menu.open = wide.matches; };
-  sync();
-  wide.addEventListener("change", sync);
-  document.addEventListener("click", event => {
-    for (const pop of document.querySelectorAll(".tb-pop[open]")) {
-      if (!pop.contains(event.target)) pop.open = false;
-    }
-    if (!wide.matches && menu.open && !menu.contains(event.target)) menu.open = false;
-  });
-  document.addEventListener("keydown", event => {
-    if (event.key !== "Escape") return;
-    for (const pop of document.querySelectorAll(".tb-pop[open]")) pop.open = false;
-    if (menu.open && !wide.matches) menu.open = false;
-  });
-  const copy = document.getElementById("copy");
-  copy.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(location.href);
-    } catch {
-      const field = document.createElement("textarea");
-      field.value = location.href;
-      field.style.position = "fixed";
-      field.style.opacity = "0";
-      document.body.appendChild(field);
-      field.select();
-      try { document.execCommand("copy"); } finally { field.remove(); }
-    }
-    copy.textContent = "copied";
-    setTimeout(() => { copy.textContent = "copy link"; }, 1500);
-  });
-})();`;
-
-interface ViewerView {
-	html: string;
-	nonce: string;
+// The relay viewer (page, stylesheet, app) is the one viewer. Reading the same files
+// here means a local publish previews exactly what the shared relay artifact shows.
+function relayViewerAsset(name: string): string {
+	return readFileSync(new URL(`../relay/internal/artifact/web/${name}`, import.meta.url), "utf8");
 }
 
-async function viewerHtml(artifacts: ArtifactStore, m: ArtifactManifest, v: ArtifactVersion): Promise<ViewerView> {
-	const isLatest = v.version === m.versions[m.versions.length - 1].version;
-	const versionItems = [
-		`<a class="tb-item${isLatest ? " current" : ""}" href="/a/${m.id}">latest</a>`,
-		...m.versions.map(
-			(x) =>
-				`<a class="tb-item${x.version === v.version ? " current" : ""}" href="/a/${m.id}/v/${x.version}">v${x.version}</a>`,
-		),
-	].join("");
-	const info = [
-		`<dt>id</dt><dd><code>${m.id}</code></dd>`,
-		`<dt>size</dt><dd>${humanBytes(v.bytes)}</dd>`,
-		`<dt>created</dt><dd>${fmtDate(v.createdAt)}</dd>`,
-		...(v.note ? [`<dt>note</dt><dd>${escapeHtml(v.note)}</dd>`] : []),
-		`<dt>versions</dt><dd>${m.versions.length} version${m.versions.length === 1 ? "" : "s"}</dd>`,
-	].join("");
-	const title = escapeHtml(m.title);
-	const bar = `<header class="topbar">
-<div class="tb-left"><span class="tb-title" id="title" title="${title}">${title}</span><span class="badge" id="kind">${m.kind}</span></div>
-<details class="tb-menu" id="menu" open>
-<summary class="tb-btn tb-more" aria-label="Artifact actions">&#8943;</summary>
-<div class="tb-right">
-<details class="tb-pop" id="version-pop">
-<summary class="tb-btn" id="version-label">v${v.version}</summary>
-<div class="tb-panel">${versionItems}</div>
-</details>
-<a class="tb-btn" id="raw" href="/a/${m.id}/v/${v.version}/raw">raw</a>
-<button class="tb-btn" id="copy" type="button">copy link</button>
-<details class="tb-pop">
-<summary class="tb-btn">info</summary>
-<div class="tb-panel"><dl class="tb-info" id="info">${info}</dl></div>
-</details>
-</div>
-</details>
-</header>`;
-	const body = await renderBody(artifacts, m.id, v, m.title);
-	const nonce = randomBytes(16).toString("base64");
-	return {
-		nonce,
-		html:
-			`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(`${m.title} — omp artifacts`)}</title><style>${chromeCss()}</style></head><body class="viewer">${bar}<main class="content ${body.cls}" id="content">${body.html}</main><script nonce="${nonce}">${VIEWER_SCRIPT}</script></body></html>`,
-	};
+let viewerScriptSource: string | undefined;
+function viewerScript(): string {
+	viewerScriptSource ??= relayViewerAsset("viewer.js");
+	return viewerScriptSource;
 }
 
-async function renderBody(
-	artifacts: ArtifactStore,
-	id: string,
-	v: ArtifactVersion,
-	title: string,
-): Promise<{ html: string; cls: string }> {
-	const raw = `/a/${id}/v/${v.version}/raw`;
-	if (v.bytes > MAX_RENDER_CHARS && isTextKind(v.kind)) {
-		return {
-			cls: "is-doc",
-			html: `<div class="doc"><p class="dim">Document too large to render inline (${humanBytes(v.bytes)}). <a href="${raw}">Open raw</a>.</p></div>`,
-		};
+let localViewerPage: string | undefined;
+function viewerPage(): string {
+	if (localViewerPage) return localViewerPage;
+	const template = relayViewerAsset("viewer.html");
+	const chromeMarker = "/*{{chrome}}*/";
+	const modeMarker = "<!--{{mode}}-->";
+	if (!template.includes(chromeMarker) || !template.includes(modeMarker)) {
+		throw new Error("shared viewer template is missing the chrome or mode marker");
 	}
-	const bytes = await artifacts.readVersionFile(id, v);
-	const text = () => new TextDecoder().decode(bytes);
-	switch (v.kind) {
-		case "md":
-			return { cls: "is-doc", html: `<article class="doc">${markdownToHtml(text())}</article>` };
-		case "html":
-			return {
-				cls: "is-frame",
-				html: `<iframe sandbox="allow-scripts" src="${raw}" title="${escapeHtml(title)}"></iframe>`,
-			};
-		case "svg":
-		case "png":
-		case "jpeg":
-		case "gif":
-		case "webp":
-			return { cls: "is-media", html: `<img src="${raw}" alt="${escapeHtml(title)}">` };
-		case "csv":
-			return { cls: "is-doc", html: `<div class="table-wrap">${csvToHtmlTable(text())}</div>` };
-		case "json":
-			try {
-				return {
-					cls: "is-doc",
-					html: `<div class="doc"><pre><code>${escapeHtml(JSON.stringify(JSON.parse(text()), null, 2))}</code></pre></div>`,
-				};
-			} catch {
-				return {
-					cls: "is-doc",
-					html: `<div class="doc"><pre><code>${escapeHtml(text())}</code></pre></div>`,
-				};
-			}
-		default:
-			return {
-				cls: "is-doc",
-				html: `<div class="doc"><pre><code>${escapeHtml(text())}</code></pre></div>`,
-			};
-	}
+	localViewerPage = template
+		.replace(chromeMarker, () => chromeCss())
+		.replace(modeMarker, () => '<meta name="artifact-mode" content="plaintext">');
+	return localViewerPage;
 }
 
-function viewerResponse(view: ViewerView): Response {
-	// the bar's copy/menu script is the only page script; nonce-bound so artifact
-	// content can never inject one
-	return new Response(view.html, {
-		status: 200,
-		headers: {
-			"content-type": "text/html; charset=utf-8",
-			"x-content-type-options": "nosniff",
-			"content-security-policy": `default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${view.nonce}'; frame-src 'self'; object-src 'none'; base-uri 'none'`,
-		},
-	});
+const VIEWER_HEADERS = {
+	"content-type": "text/html; charset=utf-8",
+	"cache-control": "no-store",
+	"x-content-type-options": "nosniff",
+	// script-src 'self' loads /a/viewer.js; 'unsafe-inline' is inherited by the
+	// sandboxed srcdoc iframe so artifact HTML can run its own inline scripts
+	"content-security-policy":
+		"default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'",
+};
+
+function viewerResponse(): Response {
+	return new Response(viewerPage(), { status: 200, headers: VIEWER_HEADERS });
+}
+
+const VIEWER_SCRIPT_HEADERS = {
+	"content-type": "text/javascript; charset=utf-8",
+	"cache-control": "no-store",
+	"x-content-type-options": "nosniff",
+};
+
+function viewerScriptResponse(): Response {
+	return new Response(viewerScript(), { status: 200, headers: VIEWER_SCRIPT_HEADERS });
 }
 
 function notFoundHtml(what: string): string {
@@ -774,6 +492,9 @@ export async function handleArtifactsRequest(req: Request, artifacts: ArtifactSt
 		if (seg[0] === "favicon.ico") {
 			return new Response(null, { status: 204 });
 		}
+		if (seg[0] === "a" && seg[1] === "viewer.js" && seg.length === 2) {
+			return viewerScriptResponse();
+		}
 		if (seg[0] === "api" && seg[1] === "artifacts") {
 			if (seg.length === 2) {
 				const list = await artifacts.list();
@@ -806,6 +527,10 @@ export async function handleArtifactsRequest(req: Request, artifacts: ArtifactSt
 					.join(", ");
 				return htmlResponse(notFoundHtml(`artifact "${id}"${others ? ` — available: ${others}` : ""}`), 404);
 			}
+			if (seg[2] === "meta" && seg.length === 3) {
+				// mirrors the relay viewer contract so the shared viewer.js works unchanged
+				return jsonResponse(m);
+			}
 			if (seg[2] === "v" && seg.length >= 4) {
 				const n = Number(seg[3]);
 				if (!Number.isInteger(n) || n < 1 || String(n) !== seg[3]) {
@@ -814,11 +539,11 @@ export async function handleArtifactsRequest(req: Request, artifacts: ArtifactSt
 				if (seg[4] === "raw" && seg.length === 5) return rawResponse(artifacts, id, n);
 				const v = m.versions.find((x) => x.version === n);
 				if (!v) return htmlResponse(notFoundHtml(`version ${n} of ${id}`), 404);
-				if (seg.length === 4) return viewerResponse(await viewerHtml(artifacts, m, v));
+				if (seg.length === 4) return viewerResponse();
 			} else if (seg[2] === "raw" && seg.length === 3) {
 				return rawResponse(artifacts, id, undefined);
 			} else if (seg.length === 2) {
-				return viewerResponse(await viewerHtml(artifacts, m, m.versions[m.versions.length - 1]));
+				return viewerResponse();
 			}
 		}
 		return htmlResponse(notFoundHtml(url.pathname), 404);
@@ -1482,8 +1207,6 @@ export const __internals = {
 	slugify,
 	tokenize,
 	parseCommandArgs,
-	markdownToHtml,
-	csvToHtmlTable,
 	ArtifactStore,
 	handleArtifactsRequest,
 	publishCore,
