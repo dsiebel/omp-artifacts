@@ -33,6 +33,7 @@ summary{list-style:none}summary::-webkit-details-marker{display:none}
 .tb-item.current{font-weight:700}
 .tb-info{display:grid;grid-template-columns:auto 1fr;gap:.15rem .7rem;margin:0;padding:.15rem .3rem;font-size:.82rem}
 .tb-info dt{color:var(--muted)}.tb-info dd{margin:0;overflow-wrap:anywhere}
+@media(min-width:641px){.tb-info{min-width:18rem}}
 
 /* Narrow viewports: every right-hand control lives behind one overflow menu. */
 @media(max-width:640px){
