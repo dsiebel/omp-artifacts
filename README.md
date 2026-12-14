@@ -59,13 +59,15 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
 
 ### Agent tools
 
-- `publish` — encrypt and publish inline text or a filesystem/`local://` source as a
-  versioned artifact on the configured relay (`OMP_ARTIFACTS_REMOTE_URL`,
-  `share.serverUrl`, or `collab.relayUrl`). With no relay configured it fails and
-  names the options. Supported kinds: `md`, `html`, `svg`, `csv`, `txt`, `json`,
-  `png`, `jpeg`, `gif`, `webp`. Use `id` to add a version.
-- `artifacts` — list/get from the configured relay; listing shows public relay
-  metadata, while get decrypts artifacts this installation can access.
+- `artifacts` — the one artifact tool, with `action`:
+  - `publish` — encrypt and publish inline text or a filesystem/`local://` source as
+    a versioned artifact on the configured relay (`OMP_ARTIFACTS_REMOTE_URL`,
+    `share.serverUrl`, or `collab.relayUrl`). With no relay configured it fails and
+    names the options. Supported kinds: `md`, `html`, `svg`, `csv`, `txt`, `json`,
+    `png`, `jpeg`, `gif`, `webp`. Use `id` to add a version.
+  - `list` (default) — public relay metadata.
+  - `get` — decrypt an artifact this installation has the key for, or one named by a
+    viewer link.
 
 ### Command
 
@@ -94,11 +96,11 @@ Environment overrides:
 
 ## Remote publishing
 
-Relay selection is shared by the `publish` and `artifacts` tools and the `/artifact`
-command. `OMP_ARTIFACTS_REMOTE_URL` takes precedence; otherwise the extension uses
-the configured `share.serverUrl` relay, then `collab.relayUrl`. With none configured,
-publish/list/get fail and report these options. There is no local backend or
-per-command override.
+Relay selection is shared by the `artifacts` tool and the `/artifact` command.
+`OMP_ARTIFACTS_REMOTE_URL` takes precedence; otherwise the extension uses the
+configured `share.serverUrl` relay, then `collab.relayUrl`. With none configured,
+both fail and report these options. There is no local backend or per-command
+override.
 
 Remote publishing encrypts documents client-side with AES-256-GCM before upload.
 The extension saves the AES key and per-artifact write token in owner-only files

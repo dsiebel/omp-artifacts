@@ -1,7 +1,7 @@
 /**
  * omp artifacts — versioned artifact publishing to a configured relay.
  *
- * Tools:    `publish` (create/new version), `artifacts` (list/get).
+ * Tool:     `artifacts` (publish/list/get).
  * Command:  /artifact <path|local://name> [flags] | list | open <id>
  * Config:   relay from OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl;
  *           with none configured, publishing reports how to configure one.
@@ -371,13 +371,14 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 	const z = pi.zod;
 
 	pi.registerTool({
-		name: "publish",
-		label: "Publish artifact",
+		name: "artifacts",
+		label: "Artifacts",
 		description:
-			`Publish encrypted artifacts to the configured relay (OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl). With no relay configured it fails and names the configuration options. ` +
-			`Pass inline content or a source path. Kinds: ${KINDS.join(", ")}. For updates, pass the remote id returned by the first publish. ` +
-			`The viewer link is read-only; edit credentials are stored locally. Returns id, version, and the viewer URL.`,
+			`Publish, list, or read artifacts on the configured relay (OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl); fails with the configuration options when none is set. ` +
+			`action "publish" encrypts inline content or a source path and returns the id, version, and viewer URL; "list" (default) shows public relay metadata; "get" decrypts an artifact this installation has the key for, or one named by a viewer link. ` +
+			`Supported kinds: ${KINDS.join(", ")}. For updates, pass the remote id returned by the first publish. The viewer link is read-only; edit credentials are stored locally.`,
 		parameters: z.object({
+			action: z.string().optional(),
 			title: z.string().optional(),
 			content: z.string().optional(),
 			source: z.string().optional(),
@@ -385,43 +386,23 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 			id: z.string().optional(),
 			note: z.string().optional(),
 			update: z.boolean().optional(),
+			version: z.number().optional(),
+			link: z.string().optional(),
+			cursor: z.string().optional(),
+			limit: z.number().optional(),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {
 				return { content: [{ type: "text", text: "Cancelled" }], isError: true };
 			}
 			try {
-				// params passed schema validation; cast restores the field names omptype inference loses
-				const out = await publishCore(params as PublishInput, ctx, requireRelayBase(pi));
-				return { content: [{ type: "text", text: out.text }], details: out.details };
-			} catch (err) {
-				return { content: [{ type: "text", text: `Error: ${errMessage(err)}` }], isError: true };
-			}
-		},
-	});
-
-	pi.registerTool({
-		name: "artifacts",
-		label: "Artifacts",
-		description:
-			`List or read artifacts from the configured relay (OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl); fails with the configuration options when none is set. ` +
-			`Listing exposes public metadata for all artifacts on the relay; get decrypts only when this installation has the key or you provide the viewer link. ` +
-			`Text content is returned inline (bounded); binary and large artifacts return a local cached file path.`,
-		parameters: z.object({
-			action: z.string().optional(),
-			id: z.string().optional(),
-			version: z.number().optional(),
-			link: z.string().optional(),
-			cursor: z.string().optional(),
-			limit: z.number().optional(),
-		}),
-		async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
-			if (signal?.aborted) {
-				return { content: [{ type: "text", text: "Cancelled" }], isError: true };
-			}
-			try {
 				const action = params.action ?? "list";
 				const base = requireRelayBase(pi);
+				if (action === "publish") {
+					// params passed schema validation; cast restores the field names omptype inference loses
+					const out = await publishCore(params as PublishInput, ctx, base);
+					return { content: [{ type: "text", text: out.text }], details: out.details };
+				}
 				if (action === "list") {
 					const result = await remoteArtifactListText(base, params.limit, params.cursor);
 					return { content: [{ type: "text", text: result.text }], details: result.details };
@@ -443,7 +424,7 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					});
 					return { content: [{ type: "text", text: result.text }], details: result.details };
 				}
-				throw new ArtifactError(`unknown action "${action}" — use "list" or "get"`);
+				throw new ArtifactError(`unknown action "${action}" — use "publish", "list", or "get"`);
 			} catch (err) {
 				return { content: [{ type: "text", text: `Error: ${errMessage(err)}` }], isError: true };
 			}
