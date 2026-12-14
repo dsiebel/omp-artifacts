@@ -237,7 +237,12 @@ success.
 The client can form `https://relay.example.com/a/<id>#<base64url-key>` from the
 configured `https://relay.example.com/a` upload base. The viewer decrypts
 in-browser and renders markdown/CSV/JSON/images; HTML is rendered in a sandboxed
-iframe.
+iframe. Its chrome is a 44px top bar (title, kind, version menu, download, copy
+link, info) above a full-height content area. The relay inlines
+`internal/artifact/web/chrome.css` into the viewer page and the extension's local
+viewer reads the same file, so both hosts render the same bar and layout. Because
+`/raw` serves ciphertext, download and source view act on the decrypted bytes in
+the browser; decrypted HTML is never opened as a top-level document.
 
 ## Configuration
 

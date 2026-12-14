@@ -14,7 +14,8 @@
  * glob/bash work on them directly in any session.
  */
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
-import { existsSync, type Dirent } from "node:fs";
+import { existsSync, readFileSync, type Dirent } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Server } from "bun";
@@ -550,24 +551,20 @@ function parseCsv(src: string, maxRows: number): string[][] {
 
 // ---------------------------------------------------------------- pages
 
-const CSS = `:root{--bg:#ffffff;--fg:#1a1a1a;--dim:#6b7280;--line:#e5e7eb;--code:#f6f8fa;--accent:#0969da;--badge:#eef2ff}
-@media (prefers-color-scheme:dark){:root{--bg:#0e1116;--fg:#e6e8eb;--dim:#8b949e;--line:#21262d;--code:#161b22;--accent:#58a6ff;--badge:#1c2333}}
-*{box-sizing:border-box}body{margin:0;padding:2rem 1rem;background:var(--bg);color:var(--fg);font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:56rem;margin:0 auto}h1{font-size:1.6rem;border-bottom:1px solid var(--line);padding-bottom:.4rem}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-code{background:var(--code);padding:.1em .35em;border-radius:4px;font-size:.9em}
-pre{background:var(--code);padding:.8rem 1rem;border-radius:8px;overflow:auto}pre code{background:none;padding:0}
-table{border-collapse:collapse;margin:1rem 0;width:100%}th,td{border:1px solid var(--line);padding:.35rem .6rem;text-align:left}
-th{background:var(--code)}blockquote{border-left:3px solid var(--line);margin:1rem 0;padding:.2rem 1rem;color:var(--dim)}
-.meta{color:var(--dim);font-size:.9rem;margin:.2rem 0 1rem}.dim{color:var(--dim)}
-.badge{display:inline-block;background:var(--badge);border-radius:99px;padding:0 .6em;font-size:.78em;font-family:ui-monospace,monospace}
-img{max-width:100%}iframe{width:100%;height:70vh;border:1px solid var(--line);border-radius:8px;background:#fff}
-footer{margin-top:2rem;border-top:1px solid var(--line);padding-top:.6rem;color:var(--dim);font-size:.85rem}
-.versions a{margin-right:.6em}.versions .current{font-weight:700;color:var(--fg);text-decoration:none}`;
+// One shared chrome stylesheet for both viewers: the relay inlines the same file
+// (relay/internal/artifact/web/chrome.css) into its embedded viewer. Loaded lazily
+// so a missing relay checkout breaks only the viewer, not publishing.
+let viewerChrome: string | undefined;
+function chromeCss(): string {
+	viewerChrome ??= readFileSync(new URL("../relay/internal/artifact/web/chrome.css", import.meta.url), "utf8");
+	return viewerChrome;
+}
+
+const LOCAL_CSS = `body{padding:2rem 1rem}main{max-width:56rem;margin:0 auto}h1{font-size:1.6rem;border-bottom:1px solid var(--line);padding-bottom:.4rem}.meta{color:var(--muted);font-size:.9rem;margin:.2rem 0 1rem}footer{margin-top:2rem;border-top:1px solid var(--line);padding-top:.6rem;color:var(--muted);font-size:.85rem}`;
 
 function page(title: string, body: string): string {
-	// shared page skeleton for every HTML response; headers in HTML_HEADERS must stay in sync
-	return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>${CSS}</style></head><body><main>${body}</main></body></html>`;
+	// index/not-found skeleton; viewer pages carry a nonce-bound script, so they use viewerHtml
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>${chromeCss()}${LOCAL_CSS}</style></head><body><main>${body}</main></body></html>`;
 }
 
 function indexHtml(list: ArtifactManifest[], root: string, host: string): string {
@@ -584,48 +581,154 @@ ${list.length ? `<table><thead><tr><th>Title</th><th>Id</th><th>Kind</th><th>Lat
 	return page("omp artifacts", body);
 }
 
-async function viewerHtml(artifacts: ArtifactStore, m: ArtifactManifest, v: ArtifactVersion): Promise<string> {
-	const isLatest = v.version === m.versions[m.versions.length - 1].version;
-	const nav = m.versions
-		.map(
-			(x) =>
-				`<a href="/a/${m.id}/v/${x.version}"${x.version === v.version ? ' class="current"' : ""}>v${x.version}</a>`,
-		)
-		.join(" ");
-	const meta = `<p class="meta"><span class="badge">${m.kind}</span> <code>${m.id}</code> &middot; ${humanBytes(v.bytes)} &middot; ${fmtDate(v.createdAt)}${v.note ? ` &middot; ${escapeHtml(v.note)}` : ""}</p>
-<p class="meta versions">${isLatest ? `<a href="/a/${m.id}" class="current">latest</a> ` : `<a href="/a/${m.id}">latest</a> `}${nav} &middot; <a href="/a/${m.id}/v/${v.version}/raw">raw</a></p>`;
-	const body = await renderBody(artifacts, m.id, v);
-	return page(`${m.title} — omp artifacts`, `<h1>${escapeHtml(m.title)}</h1>${meta}${body}`);
+// Viewer chrome: the bar markup mirrors relay/internal/artifact/web/viewer.html and
+// both viewers load the same chrome.css; keep the structure and class names in sync.
+const VIEWER_SCRIPT = `(() => {
+  const menu = document.getElementById("menu");
+  const wide = window.matchMedia("(min-width: 641px)");
+  const sync = () => { menu.open = wide.matches; };
+  sync();
+  wide.addEventListener("change", sync);
+  document.addEventListener("click", event => {
+    for (const pop of document.querySelectorAll(".tb-pop[open]")) {
+      if (!pop.contains(event.target)) pop.open = false;
+    }
+    if (!wide.matches && menu.open && !menu.contains(event.target)) menu.open = false;
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    for (const pop of document.querySelectorAll(".tb-pop[open]")) pop.open = false;
+    if (menu.open && !wide.matches) menu.open = false;
+  });
+  const copy = document.getElementById("copy");
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(location.href);
+    } catch {
+      const field = document.createElement("textarea");
+      field.value = location.href;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.appendChild(field);
+      field.select();
+      try { document.execCommand("copy"); } finally { field.remove(); }
+    }
+    copy.textContent = "copied";
+    setTimeout(() => { copy.textContent = "copy link"; }, 1500);
+  });
+})();`;
+
+interface ViewerView {
+	html: string;
+	nonce: string;
 }
 
-async function renderBody(artifacts: ArtifactStore, id: string, v: ArtifactVersion): Promise<string> {
+async function viewerHtml(artifacts: ArtifactStore, m: ArtifactManifest, v: ArtifactVersion): Promise<ViewerView> {
+	const isLatest = v.version === m.versions[m.versions.length - 1].version;
+	const versionItems = [
+		`<a class="tb-item${isLatest ? " current" : ""}" href="/a/${m.id}">latest</a>`,
+		...m.versions.map(
+			(x) =>
+				`<a class="tb-item${x.version === v.version ? " current" : ""}" href="/a/${m.id}/v/${x.version}">v${x.version}</a>`,
+		),
+	].join("");
+	const info = [
+		`<dt>id</dt><dd><code>${m.id}</code></dd>`,
+		`<dt>size</dt><dd>${humanBytes(v.bytes)}</dd>`,
+		`<dt>created</dt><dd>${fmtDate(v.createdAt)}</dd>`,
+		...(v.note ? [`<dt>note</dt><dd>${escapeHtml(v.note)}</dd>`] : []),
+		`<dt>versions</dt><dd>${m.versions.length} version${m.versions.length === 1 ? "" : "s"}</dd>`,
+	].join("");
+	const title = escapeHtml(m.title);
+	const bar = `<header class="topbar">
+<div class="tb-left"><span class="tb-title" id="title" title="${title}">${title}</span><span class="badge" id="kind">${m.kind}</span></div>
+<details class="tb-menu" id="menu" open>
+<summary class="tb-btn tb-more" aria-label="Artifact actions">&#8943;</summary>
+<div class="tb-right">
+<details class="tb-pop" id="version-pop">
+<summary class="tb-btn" id="version-label">v${v.version}</summary>
+<div class="tb-panel">${versionItems}</div>
+</details>
+<a class="tb-btn" id="raw" href="/a/${m.id}/v/${v.version}/raw">raw</a>
+<button class="tb-btn" id="copy" type="button">copy link</button>
+<details class="tb-pop">
+<summary class="tb-btn">info</summary>
+<div class="tb-panel"><dl class="tb-info" id="info">${info}</dl></div>
+</details>
+</div>
+</details>
+</header>`;
+	const body = await renderBody(artifacts, m.id, v, m.title);
+	const nonce = randomBytes(16).toString("base64");
+	return {
+		nonce,
+		html:
+			`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(`${m.title} — omp artifacts`)}</title><style>${chromeCss()}</style></head><body class="viewer">${bar}<main class="content ${body.cls}" id="content">${body.html}</main><script nonce="${nonce}">${VIEWER_SCRIPT}</script></body></html>`,
+	};
+}
+
+async function renderBody(
+	artifacts: ArtifactStore,
+	id: string,
+	v: ArtifactVersion,
+	title: string,
+): Promise<{ html: string; cls: string }> {
+	const raw = `/a/${id}/v/${v.version}/raw`;
 	if (v.bytes > MAX_RENDER_CHARS && isTextKind(v.kind)) {
-		return `<p class="dim">Document too large to render inline (${humanBytes(v.bytes)}). <a href="/a/${id}/v/${v.version}/raw">Open raw</a>.</p>`;
+		return {
+			cls: "is-doc",
+			html: `<div class="doc"><p class="dim">Document too large to render inline (${humanBytes(v.bytes)}). <a href="${raw}">Open raw</a>.</p></div>`,
+		};
 	}
 	const bytes = await artifacts.readVersionFile(id, v);
 	const text = () => new TextDecoder().decode(bytes);
 	switch (v.kind) {
 		case "md":
-			return markdownToHtml(text());
+			return { cls: "is-doc", html: `<article class="doc">${markdownToHtml(text())}</article>` };
 		case "html":
-			return `<iframe sandbox="allow-scripts" src="/a/${id}/v/${v.version}/raw" title="artifact"></iframe><p class="dim">Rendered in a sandboxed iframe. <a href="/a/${id}/v/${v.version}/raw">Open raw</a>.</p>`;
+			return {
+				cls: "is-frame",
+				html: `<iframe sandbox="allow-scripts" src="${raw}" title="${escapeHtml(title)}"></iframe>`,
+			};
 		case "svg":
 		case "png":
 		case "jpeg":
 		case "gif":
 		case "webp":
-			return `<img src="/a/${id}/v/${v.version}/raw" alt="${escapeHtml(id)}">`;
+			return { cls: "is-media", html: `<img src="${raw}" alt="${escapeHtml(title)}">` };
 		case "csv":
-			return csvToHtmlTable(text());
+			return { cls: "is-doc", html: `<div class="table-wrap">${csvToHtmlTable(text())}</div>` };
 		case "json":
 			try {
-				return `<pre><code>${escapeHtml(JSON.stringify(JSON.parse(text()), null, 2))}</code></pre>`;
+				return {
+					cls: "is-doc",
+					html: `<div class="doc"><pre><code>${escapeHtml(JSON.stringify(JSON.parse(text()), null, 2))}</code></pre></div>`,
+				};
 			} catch {
-				return `<pre><code>${escapeHtml(text())}</code></pre>`;
+				return {
+					cls: "is-doc",
+					html: `<div class="doc"><pre><code>${escapeHtml(text())}</code></pre></div>`,
+				};
 			}
 		default:
-			return `<pre><code>${escapeHtml(text())}</code></pre>`;
+			return {
+				cls: "is-doc",
+				html: `<div class="doc"><pre><code>${escapeHtml(text())}</code></pre></div>`,
+			};
 	}
+}
+
+function viewerResponse(view: ViewerView): Response {
+	// the bar's copy/menu script is the only page script; nonce-bound so artifact
+	// content can never inject one
+	return new Response(view.html, {
+		status: 200,
+		headers: {
+			"content-type": "text/html; charset=utf-8",
+			"x-content-type-options": "nosniff",
+			"content-security-policy": `default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'nonce-${view.nonce}'; frame-src 'self'; object-src 'none'; base-uri 'none'`,
+		},
+	});
 }
 
 function notFoundHtml(what: string): string {
@@ -644,7 +747,7 @@ const HTML_HEADERS = {
 };
 
 function htmlResponse(body: string, status = 200): Response {
-	// every HTML page shares these headers; CSP assumes pages carry no scripts
+	// index and not-found pages carry no scripts; viewer pages use viewerResponse
 	return new Response(body, { status, headers: HTML_HEADERS });
 }
 function jsonResponse(obj: unknown, status = 200): Response {
@@ -711,11 +814,11 @@ export async function handleArtifactsRequest(req: Request, artifacts: ArtifactSt
 				if (seg[4] === "raw" && seg.length === 5) return rawResponse(artifacts, id, n);
 				const v = m.versions.find((x) => x.version === n);
 				if (!v) return htmlResponse(notFoundHtml(`version ${n} of ${id}`), 404);
-				if (seg.length === 4) return htmlResponse(await viewerHtml(artifacts, m, v));
+				if (seg.length === 4) return viewerResponse(await viewerHtml(artifacts, m, v));
 			} else if (seg[2] === "raw" && seg.length === 3) {
 				return rawResponse(artifacts, id, undefined);
 			} else if (seg.length === 2) {
-				return htmlResponse(await viewerHtml(artifacts, m, m.versions[m.versions.length - 1]));
+				return viewerResponse(await viewerHtml(artifacts, m, m.versions[m.versions.length - 1]));
 			}
 		}
 		return htmlResponse(notFoundHtml(url.pathname), 404);

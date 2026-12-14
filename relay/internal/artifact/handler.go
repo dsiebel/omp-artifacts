@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	"bytes"
 	"crypto/rand"
 	"embed"
 	"encoding/base64"
@@ -18,8 +19,27 @@ import (
 	"omp-artifacts-extension/relay/internal/httpbody"
 )
 
-//go:embed web/viewer.html
+//go:embed web/viewer.html web/chrome.css
 var pages embed.FS
+
+// web/chrome.css is shared with the local extension viewer (src/index.ts); the
+// viewer inlines it here so both hosts render the same top bar and layout.
+var chromeMarker = []byte("/*{{chrome}}*/")
+
+func viewerPage() ([]byte, error) {
+	page, err := pages.ReadFile("web/viewer.html")
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Contains(page, chromeMarker) {
+		return nil, errors.New("viewer.html is missing the shared chrome stylesheet marker")
+	}
+	chrome, err := pages.ReadFile("web/chrome.css")
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Replace(page, chromeMarker, chrome, 1), nil
+}
 
 var allowedKinds = map[string]struct{}{
 	"md": {}, "html": {}, "svg": {}, "csv": {}, "txt": {}, "json": {},
@@ -270,7 +290,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	page, err := pages.ReadFile("web/viewer.html")
+	page, err := viewerPage()
 	if err != nil {
 		http.Error(w, "artifact viewer unavailable", http.StatusInternalServerError)
 		return

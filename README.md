@@ -77,8 +77,11 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
 
 The default store is `~/.omp/artifacts/<id>/`, with a `manifest.json` and immutable
 `v<n>.<ext>` files. The local viewer binds to `127.0.0.1:7490` by default. Its
-index links to rendered detail pages; HTML detail pages retain their sandboxed
-iframe and `raw` link. The store persists independently of the viewer process.
+index links to rendered detail pages. Detail pages fill the viewport below a thin
+top bar that carries the title, kind, version selector, `raw` link, copy-link and
+an info popover; artifacts render edge to edge (HTML in a sandboxed iframe) while
+text keeps a readable column. The store persists independently of the viewer
+process.
 
 Environment overrides:
 
