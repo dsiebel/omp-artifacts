@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/dsiebel/omp-artifacts/compare/v1.2.0...v2.0.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* Artifact viewer redesign and relay-only backend ([#20](https://github.com/dsiebel/omp-artifacts/issues/20))
+
+### Features
+
+* Artifact viewer redesign and relay-only backend ([#20](https://github.com/dsiebel/omp-artifacts/issues/20)) ([ea33aa9](https://github.com/dsiebel/omp-artifacts/commit/ea33aa98d9a68a195976fab37a64fb4a98b0d2b0))
+
 ## [1.2.0](https://github.com/dsiebel/omp-artifacts/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 
