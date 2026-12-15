@@ -34,6 +34,9 @@ jobs:
         with:
           bun-version: 1.4.5
 
+      - name: Test extension and artifact viewer
+        run: bun test
+
       # Builds the guest exactly as the release does and exercises the relayweb
       # build tag, so embed breakage fails the PR instead of the release.
       - name: Build collab-web browser guest

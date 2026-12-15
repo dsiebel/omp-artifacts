@@ -297,10 +297,20 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 		h.writeStoreError(w, err)
 		return
 	}
-	version := 0
 	if raw := r.PathValue("version"); raw != "" {
-		version, err = strconv.Atoi(raw)
-		if err != nil || version < 1 || version > len(manifest.Versions) {
+		version, err := strconv.Atoi(raw)
+		if err != nil || version < 1 {
+			http.NotFound(w, r)
+			return
+		}
+		found := false
+		for _, entry := range manifest.Versions {
+			if entry.Version == version {
+				found = true
+				break
+			}
+		}
+		if !found {
 			http.NotFound(w, r)
 			return
 		}

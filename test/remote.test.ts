@@ -1,0 +1,263 @@
+import { expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+	artifactBaseFromRelayUrl,
+	getRemoteArtifact,
+	loadRemoteState,
+	publishRemote,
+	remoteBaseFromUrl,
+} from "../src/remote";
+import { FakeRelay } from "./helpers/fake-relay";
+
+async function tempRoot(): Promise<string> {
+	return mkdtemp(join(tmpdir(), "omp-artifacts-remote-"));
+}
+
+async function openSealed(sealed: Uint8Array, rawKey: Uint8Array): Promise<Uint8Array> {
+	const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
+	return new Uint8Array(
+		await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12)),
+	);
+}
+
+test("relay base validation accepts only safe HTTPS and endpoint shapes", () => {
+	const valid: Array<[string, string]> = [
+		["https://relay.example.com/a", "https://relay.example.com/a"],
+		["https://relay.example.com/a/", "https://relay.example.com/a"],
+		["http://127.0.0.1:7475/a", "http://127.0.0.1:7475/a"],
+		["http://localhost:7475/a", "http://localhost:7475/a"],
+	];
+	for (const [input, want] of valid) {
+		expect(remoteBaseFromUrl(input)).toBe(want);
+	}
+	const invalid = [
+		["http://relay.example.com/a", /HTTPS/],
+		["https://relay.example.com/s", /must point at the relay \/a endpoint/],
+		["https://user:pass@relay.example.com/a", /credentials/],
+		["https://relay.example.com/a?x=1", /query/],
+		["https://relay.example.com/a#frag", /fragment/],
+		["not-a-url", /absolute HTTPS URL/],
+	];
+	for (const [input, pattern] of invalid) {
+		expect(() => remoteBaseFromUrl(String(input))).toThrow(pattern as RegExp);
+	}
+
+	const mapped: Array<[string, string]> = [
+		["https://relay.example.com/s", "https://relay.example.com/a"],
+		["https://relay.example.com/s/session-id", "https://relay.example.com/a"],
+		["wss://relay.example.com", "https://relay.example.com/a"],
+		["ws://127.0.0.1:7475/r/room", "http://127.0.0.1:7475/a"],
+	];
+	for (const [input, want] of mapped) {
+		expect(artifactBaseFromRelayUrl(input, "share.serverUrl")).toBe(want);
+	}
+	const invalidMapped = [
+		["ws://relay.example.com", /HTTPS or wss/],
+		["https://user@relay.example.com/s", /credentials/],
+		["relative/path", /absolute URL/],
+	];
+	for (const [input, pattern] of invalidMapped) {
+		expect(() => artifactBaseFromRelayUrl(String(input), "share.serverUrl")).toThrow(pattern as RegExp);
+	}
+});
+
+test("publishRemote encrypts uploads, persists owner-only state, and updates versions", async () => {
+	const relay = await new FakeRelay().start();
+	const root = await tempRoot();
+	try {
+		const v1Data = new TextEncoder().encode("# Quarterly report\n\nsecret-v1");
+		const created = await publishRemote({
+			base: relay.base,
+			root,
+			title: "Quarterly report",
+			kind: "md",
+			note: "first version",
+			data: v1Data,
+		});
+		expect(created.version).toBe(1);
+		expect(created.stateSaved).toBe(true);
+		expect(created.url).toBe(`${relay.base}/${created.id}#${created.url.split("#")[1]}`);
+
+		const artifact = relay.artifact(created.id)!;
+		const sealedV1 = artifact.blobs.get(1)!;
+		expect(sealedV1.byteLength).toBe(v1Data.byteLength + 28);
+		expect(Buffer.from(sealedV1).includes(Buffer.from(v1Data))).toBe(false);
+		const viewerKey = created.url.split("#")[1];
+		const decodedKey = new Uint8Array(Buffer.from(viewerKey, "base64url"));
+		expect(decodedKey.byteLength).toBe(32);
+		expect(await openSealed(sealedV1, decodedKey)).toEqual(v1Data);
+
+		const post = relay.requests.find((entry) => entry.method === "POST")!;
+		expect(post.headers["content-type"]).toBe("application/octet-stream");
+		expect(post.headers["x-artifact-title"]).toBe("Quarterly report");
+		expect(post.headers["x-artifact-kind"]).toBe("md");
+		expect(post.headers["x-artifact-note"]).toBe("first version");
+		expect(post.headers["x-artifact-write-token"]).toBeUndefined();
+
+		const state = await loadRemoteState(root, relay.base, created.id);
+		expect(state).toBeDefined();
+		expect(state!.key).toBe(viewerKey);
+		expect(state!.writeToken).toBe(artifact.writeToken);
+		expect(state!.version).toBe(1);
+		const serverDirs = await readdir(join(root, ".remote"));
+		expect(serverDirs).toHaveLength(1);
+		const stateFile = join(root, ".remote", serverDirs[0], `${created.id}.json`);
+		if (process.platform !== "win32") {
+			expect((await stat(join(root, ".remote"))).mode & 0o777).toBe(0o700);
+			expect((await stat(dirname(stateFile))).mode & 0o777).toBe(0o700);
+			expect((await stat(stateFile)).mode & 0o777).toBe(0o600);
+		}
+
+		const v2Data = new TextEncoder().encode("<h1>Updated report</h1>");
+		const updated = await publishRemote({
+			base: relay.base,
+			root,
+			id: created.id,
+			title: "Updated report",
+			kind: "html",
+			data: v2Data,
+		});
+		expect(updated.version).toBe(2);
+		expect(updated.id).toBe(created.id);
+		expect(updated.url.split("#")[1]).toBe(viewerKey);
+		const artifactAfter = relay.artifact(created.id)!;
+		expect(artifactAfter.versions).toHaveLength(2);
+		expect(await openSealed(artifactAfter.blobs.get(2)!, decodedKey)).toEqual(v2Data);
+		const put = relay.requests.find((entry) => entry.method === "PUT")!;
+		expect(put.headers["x-artifact-write-token"]).toBe(artifact.writeToken);
+		expect(put.headers["x-artifact-title"]).toBe("Updated report");
+		expect(put.headers["x-artifact-kind"]).toBe("html");
+		expect(put.headers["x-artifact-note"]).toBeUndefined();
+		const updatedState = await loadRemoteState(root, relay.base, created.id);
+		expect(updatedState!.version).toBe(2);
+		expect(updatedState!.title).toBe("Updated report");
+		expect(updatedState!.writeToken).toBe(artifact.writeToken);
+
+		const otherBase = "https://other.example/a";
+		const otherRoot = await tempRoot();
+		try {
+			await expect(
+				publishRemote({
+					base: otherBase,
+					root: otherRoot,
+					id: created.id,
+					title: "Hijack",
+					kind: "md",
+					data: new TextEncoder().encode("nope"),
+				}),
+			).rejects.toThrow(/not owned by this installation/);
+		} finally {
+			await rm(otherRoot, { recursive: true, force: true });
+		}
+	} finally {
+		relay.stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("getRemoteArtifact decrypts viewer links, versions, holes, and caches files privately", async () => {
+	const relay = await new FakeRelay().start();
+	const ownerRoot = await tempRoot();
+	const readerRoot = await tempRoot();
+	try {
+		const v1Data = new TextEncoder().encode("# Version one");
+		const created = await publishRemote({
+			base: relay.base,
+			root: ownerRoot,
+			title: "History",
+			kind: "md",
+			data: v1Data,
+		});
+		const v2Data = new TextEncoder().encode("# Version two");
+		await publishRemote({
+			base: relay.base,
+			root: ownerRoot,
+			id: created.id,
+			title: "History",
+			kind: "md",
+			data: v2Data,
+		});
+		const v3Data = new TextEncoder().encode("# Version three");
+		await publishRemote({
+			base: relay.base,
+			root: ownerRoot,
+			id: created.id,
+			title: "History",
+			kind: "md",
+			data: v3Data,
+		});
+		await relay.deleteVersion(created.id, 2);
+
+		const latest = await getRemoteArtifact({ base: relay.base, root: readerRoot, link: created.url });
+		expect(latest.manifest.versions.map((entry) => entry.version)).toEqual([1, 3]);
+		expect(latest.version.version).toBe(3);
+		expect(latest.bytes).toEqual(v3Data);
+		expect(await readFile(latest.path)).toEqual(Buffer.from(v3Data));
+		if (process.platform !== "win32") {
+			expect((await stat(latest.path)).mode & 0o777).toBe(0o600);
+			expect((await stat(dirname(latest.path))).mode & 0o777).toBe(0o700);
+		}
+
+		const versionLink = new URL(created.url);
+		versionLink.pathname = `${versionLink.pathname}/v/1`;
+		const explicit = await getRemoteArtifact({
+			base: relay.base,
+			root: readerRoot,
+			link: versionLink.toString(),
+		});
+		expect(explicit.version.version).toBe(1);
+		expect(explicit.bytes).toEqual(v1Data);
+
+		const byId = await getRemoteArtifact({ base: relay.base, root: ownerRoot, id: created.id, version: 1 });
+		expect(byId.bytes).toEqual(v1Data);
+		await expect(
+			getRemoteArtifact({ base: relay.base, root: ownerRoot, id: created.id, version: 2 }),
+		).rejects.toThrow(/has no version 2/);
+	} finally {
+		relay.stop();
+		await rm(ownerRoot, { recursive: true, force: true });
+		await rm(readerRoot, { recursive: true, force: true });
+	}
+});
+
+test("getRemoteArtifact rejects foreign links, wrong keys, and missing local state", async () => {
+	const relay = await new FakeRelay().start();
+	const ownerRoot = await tempRoot();
+	const readerRoot = await tempRoot();
+	try {
+		const data = new TextEncoder().encode("# Private");
+		const created = await publishRemote({
+			base: relay.base,
+			root: ownerRoot,
+			title: "Private",
+			kind: "md",
+			data,
+		});
+		const key = created.url.split("#")[1];
+		await expect(
+			getRemoteArtifact({ base: relay.base, root: readerRoot, id: created.id }),
+		).rejects.toThrow(/no local key/);
+
+		const wrongKey = randomBytes(32).toString("base64url");
+		const shareBase = relay.base.replace(/\/a$/, "/s");
+		const badLinks: Array<[string, RegExp]> = [
+			[`https://evil.example/a/${created.id}#${key}`, /configured relay origin/],
+			[`${shareBase}/${created.id}#${key}`, /outside the configured \/a endpoint/],
+			[`${relay.base}/${created.id}/extra#${key}`, /invalid path/],
+			[`${relay.base}/${created.id}#abc`, /32 or 48 bytes/],
+			[`${relay.base}/${created.id}#${wrongKey}`, /decryption failed/],
+		];
+		for (const [link, pattern] of badLinks) {
+			await expect(
+				getRemoteArtifact({ base: relay.base, root: readerRoot, link }),
+			).rejects.toThrow(pattern);
+		}
+	} finally {
+		relay.stop();
+		await rm(ownerRoot, { recursive: true, force: true });
+		await rm(readerRoot, { recursive: true, force: true });
+	}
+});
