@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/dsiebel/omp-artifacts/compare/v2.0.0...v2.0.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/coder/websocket to v1.8.16 ([#18](https://github.com/dsiebel/omp-artifacts/issues/18)) ([810004d](https://github.com/dsiebel/omp-artifacts/commit/810004dd36fa40eacb5d90b6662972c03fca5c96))
+
 ## [2.0.0](https://github.com/dsiebel/omp-artifacts/compare/v1.2.0...v2.0.0) (2026-12-14)
 
 
