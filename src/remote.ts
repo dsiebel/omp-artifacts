@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const REMOTE_ID = /^[A-Za-z0-9_-]{10,64}$/;
@@ -65,6 +65,10 @@ export interface RemoteGetResult {
 	version: RemoteVersion;
 	bytes: Uint8Array;
 	path: string;
+}
+export interface RemoteDeleteResult {
+	id: string;
+	version?: number;
 }
 
 export function errMessage(err: unknown): string {
@@ -266,6 +270,56 @@ export async function getRemoteArtifact(input: {
 	if (bytes.byteLength > MAX_REMOTE_BYTES) throw new Error(`remote artifact exceeds ${MAX_REMOTE_BYTES} bytes`);
 	const path = await cacheRemoteBytes(input.root, input.base, id, version.version, version.kind, bytes);
 	return { manifest, version, bytes, path };
+}
+
+export async function deleteRemoteArtifact(input: {
+	base: string;
+	root: string;
+	id: string;
+	version?: number;
+}): Promise<RemoteDeleteResult> {
+	const id = input.id.trim();
+	if (!REMOTE_ID.test(id)) throw new Error(`invalid remote artifact id: ${id}`);
+	if (input.version !== undefined) {
+		if (!Number.isSafeInteger(input.version) || input.version < 1) {
+			throw new Error(`invalid version: ${input.version}`);
+		}
+	}
+	const state = await loadRemoteState(input.root, input.base, id);
+	if (!state) throw new Error(`remote artifact ${id} is not owned by this installation; delete requires its local write token`);
+	const suffix = input.version === undefined ? `/${id}` : `/${id}/v/${input.version}`;
+	await relayRequest(input.base, suffix, {
+		method: "DELETE",
+		headers: { "X-Artifact-Write-Token": state.writeToken },
+	});
+	if (input.version === undefined) {
+		await rm(remoteStatePath(input.root, input.base, id), { force: true });
+		await rm(remoteCacheDir(input.root, input.base, id), { recursive: true, force: true });
+		return { id };
+	}
+	let dir: string[];
+	try {
+		dir = await readdir(remoteCacheDir(input.root, input.base, id));
+	} catch (err) {
+		if (!(err && typeof err === "object" && "code" in err && err.code === "ENOENT")) throw err;
+		dir = [];
+	}
+	const prefix = `v${input.version}.`;
+	for (const name of dir) {
+		if (name.startsWith(prefix)) {
+			await rm(join(remoteCacheDir(input.root, input.base, id), name), { force: true });
+		}
+	}
+	if (input.version >= state.version) {
+		const manifestResponse = await relayRequest(input.base, `/${id}/meta`, { method: "GET" });
+		const manifest = parseManifest(await manifestResponse.json().catch(() => null));
+		if (manifest.id !== id || manifest.versions.length === 0) {
+			throw new Error("relay returned an invalid artifact manifest");
+		}
+		const latest = manifest.versions[manifest.versions.length - 1];
+		await saveRemoteState(input.root, { ...state, title: latest.title, kind: latest.kind, version: latest.version });
+	}
+	return { id, version: input.version };
 }
 
 export async function loadRemoteState(root: string, base: string, id: string): Promise<RemoteArtifactState | undefined> {

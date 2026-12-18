@@ -68,6 +68,9 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
   - `list` (default) — public relay metadata.
   - `get` — decrypt an artifact this installation has the key for, or one named by a
     viewer link.
+  - `delete` — delete an owned artifact (requires its id), or one version with
+    `version`; uses the locally saved write token and cleans up local credentials,
+    state, and cached files.
 
 ### Command
 
@@ -78,6 +81,8 @@ configured relay; subcommands list and open artifacts:
   (or `/artifact publish <source> …`)
 - `/artifact list [--limit N] [--cursor C]` lists the relay.
 - `/artifact open <id>` opens an artifact this installation holds a viewing key for.
+- `/artifact delete <id> [--version N]` deletes an owned artifact, or one version,
+  using the locally saved write token.
 
 A source named like a subcommand needs a path prefix, e.g. `./list`.
 
@@ -114,8 +119,10 @@ remains encrypted. Remote `get` can decrypt an id published by this installation
 or a supplied viewer link. Decrypted remote files are cached under
 `.remote-cache/` for ordinary `read`, `grep`, and other agent tools. A remote link
 with only its 32-byte key is view-only; the local write token is required for
-version updates. `/artifact open <id>` opens a remote artifact only when this
-installation has its viewing key.
+version updates and deletion. Deleting the whole artifact removes its local
+credentials and cache; deleting a single version removes only that version's cached
+file. `/artifact open <id>` opens a remote artifact only when this installation has
+its viewing key.
 
 The extension adds no relay setting of its own. It reuses omp's configured
 `share.serverUrl` (mapping its `/s` origin to the relay's `/a` artifact endpoint), or

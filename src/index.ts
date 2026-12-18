@@ -1,8 +1,8 @@
 /**
  * omp artifacts — versioned artifact publishing to a configured relay.
  *
- * Tool:     `artifacts` (publish/list/get).
- * Command:  /artifact <path|local://name> [flags] | list | open <id>
+ * Tool:     `artifacts` (publish/list/get/delete).
+ * Command:  /artifact <path|local://name> [flags] | list | open <id> | delete <id> [--version N]
  * Config:   relay from OMP_ARTIFACTS_REMOTE_URL, share.serverUrl, or collab.relayUrl;
  *           with none configured, publishing reports how to configure one.
  * State:    ~/.omp/artifacts/.remote/ (view keys + write tokens) and .remote-cache/
@@ -15,7 +15,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { homedir } from "node:os";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { artifactBaseFromRelayUrl, errMessage, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteBaseFromUrl, remoteViewerURL } from "./remote";
+import { artifactBaseFromRelayUrl, deleteRemoteArtifact, errMessage, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteBaseFromUrl, remoteViewerURL } from "./remote";
 
 // ---------------------------------------------------------------- config
 
@@ -341,7 +341,7 @@ export function parseCommandArgs(raw: string): { pos: string[]; flags: Record<st
 	const tokens = tokenize(raw);
 	const pos: string[] = [];
 	const flags: Record<string, string | boolean> = {};
-	const valueFlags = ["title", "kind", "id", "note", "limit", "cursor"];
+	const valueFlags = ["title", "kind", "id", "note", "limit", "cursor", "version"];
 	for (let i = 0; i < tokens.length; i++) {
 		const t = tokens[i];
 		if (t.startsWith("--")) {
@@ -418,7 +418,29 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					});
 					return { content: [{ type: "text", text: result.text }], details: result.details };
 				}
-				throw new ArtifactError(`unknown action "${action}" — use "publish", "list", or "get"`);
+				if (action === "delete") {
+					if (typeof params.id !== "string" || !params.id.trim()) {
+						throw new ArtifactError("delete requires an artifact `id` previously published here");
+					}
+					let version: number | undefined;
+					if (params.version !== undefined && params.version !== null) {
+						const n = Number(params.version);
+						if (!Number.isSafeInteger(n) || n < 1) throw new ArtifactError(`invalid version: ${params.version}`);
+						version = n;
+					}
+					const deleted = await deleteRemoteArtifact({
+						base,
+						root: ROOT,
+						id: params.id,
+						...(version === undefined ? {} : { version }),
+					});
+					const label = deleted.version === undefined ? "artifact" : `artifact version v${deleted.version}`;
+					return {
+						content: [{ type: "text", text: `Deleted remote ${label} ${deleted.id}` }],
+						details: { id: deleted.id, ...(deleted.version === undefined ? {} : { version: deleted.version }) },
+					};
+				}
+				throw new ArtifactError(`unknown action "${action}" — use "publish", "list", "get", or "delete"`);
 			} catch (err) {
 				return { content: [{ type: "text", text: `Error: ${errMessage(err)}` }], isError: true };
 			}
@@ -428,10 +450,11 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 	const ARTIFACT_USAGE =
 		"Usage: /artifact <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]\n" +
 		"       /artifact list [--limit N] [--cursor C]\n" +
-		"       /artifact open <id>";
+		"       /artifact open <id>\n" +
+		"       /artifact delete <id> [--version N]";
 
 	pi.registerCommand("artifact", {
-		description: "Publish to the configured relay, or list/open artifacts",
+		description: "Publish to the configured relay, or list/open/delete artifacts",
 		handler: async (args: string, ctx: CtxLike) => {
 			const { pos, flags } = parseCommandArgs(args ?? "");
 			const sub = (pos[0] ?? "").toLowerCase();
@@ -452,6 +475,25 @@ export default function artifactsExtension(pi: ExtensionAPI): void {
 					const url = remoteViewerURL(base, id, remoteState.key);
 					if (ctx.mode === "tui") openBrowser(url);
 					else notify(url);
+					return;
+				}
+				if (sub === "delete") {
+					const id = pos[1];
+					if (!id) throw new ArtifactError("/artifact delete <id> [--version N] requires an artifact id");
+					let version: number | undefined;
+					if (flags.version !== undefined) {
+						const parsed = typeof flags.version === "string" ? Number(flags.version) : Number.NaN;
+						if (!Number.isSafeInteger(parsed) || parsed < 1) throw new ArtifactError(`invalid version: ${String(flags.version)}`);
+						version = parsed;
+					}
+					const deleted = await deleteRemoteArtifact({
+						base,
+						root: ROOT,
+						id,
+						...(version === undefined ? {} : { version }),
+					});
+					const label = deleted.version === undefined ? "artifact" : `artifact version v${deleted.version}`;
+					notify(`Deleted remote ${label} ${deleted.id}`);
 					return;
 				}
 				const source = sub === "publish" ? pos[1] : pos[0];

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
 	artifactBaseFromRelayUrl,
+	deleteRemoteArtifact,
 	getRemoteArtifact,
 	loadRemoteState,
 	publishRemote,
@@ -360,5 +361,114 @@ test("getRemoteArtifact rejects foreign links, wrong keys, and missing local sta
 		relay.stop();
 		await rm(ownerRoot, { recursive: true, force: true });
 		await rm(readerRoot, { recursive: true, force: true });
+	}
+});
+
+test("deleteRemoteArtifact deletes artifacts and versions with local cleanup and clear errors", async () => {
+	const relay = await new FakeRelay().start();
+	const root = await tempRoot();
+	const foreignRoot = await tempRoot();
+	try {
+		const data = (text: string) => new TextEncoder().encode(text);
+		const created = await publishRemote({
+			base: relay.base,
+			root,
+			title: "Deletable",
+			kind: "md",
+			data: data("# v1"),
+		});
+		const id = created.id;
+		await publishRemote({ base: relay.base, root, id, title: "Deletable", kind: "md", data: data("# v2") });
+		await publishRemote({ base: relay.base, root, id, title: "Deletable", kind: "md", data: data("# v3") });
+
+		await expect(
+			deleteRemoteArtifact({ base: relay.base, root: foreignRoot, id }),
+		).rejects.toThrow(/not owned by this installation/);
+		expect(relay.artifact(id)).toBeDefined();
+
+		const beforeInvalid = relay.requests.length;
+		for (const version of [0, -1, 1.5]) {
+			await expect(
+				deleteRemoteArtifact({ base: relay.base, root, id, version }),
+			).rejects.toThrow(/invalid version/);
+		}
+		expect(relay.requests.length).toBe(beforeInvalid);
+
+		const cachedV1 = await getRemoteArtifact({ base: relay.base, root, id, version: 1 });
+		const cachedV2 = await getRemoteArtifact({ base: relay.base, root, id, version: 2 });
+		const cachedV3 = await getRemoteArtifact({ base: relay.base, root, id, version: 3 });
+		const cacheDir = dirname(cachedV1.path);
+
+		const artifact = relay.artifact(id)!;
+		const savedToken = artifact.writeToken;
+		artifact.writeToken = randomBytes(16).toString("base64url");
+		await expect(
+			deleteRemoteArtifact({ base: relay.base, root, id, version: 1 }),
+		).rejects.toThrow(/HTTP 403/);
+		expect(await loadRemoteState(root, relay.base, id)).toBeDefined();
+		expect(await readFile(cachedV1.path)).toEqual(Buffer.from("# v1"));
+		artifact.writeToken = savedToken;
+
+		await expect(
+			deleteRemoteArtifact({ base: relay.base, root, id, version: 99 }),
+		).rejects.toThrow(/HTTP 404/);
+		expect((await loadRemoteState(root, relay.base, id))!.version).toBe(3);
+
+		const deletedV1 = await deleteRemoteArtifact({ base: relay.base, root, id, version: 1 });
+		expect(deletedV1).toEqual({ id, version: 1 });
+		expect(relay.artifact(id)!.versions.map((entry) => entry.version)).toEqual([2, 3]);
+		await expect(readFile(cachedV1.path)).rejects.toThrow();
+		expect(await readFile(cachedV2.path)).toEqual(Buffer.from("# v2"));
+		expect(await readFile(cachedV3.path)).toEqual(Buffer.from("# v3"));
+		expect((await loadRemoteState(root, relay.base, id))!.version).toBe(3);
+		expect((await readdir(cacheDir)).sort()).toEqual(["v2.md", "v3.md"]);
+
+		const deletedV3 = await deleteRemoteArtifact({ base: relay.base, root, id, version: 3 });
+		expect(deletedV3).toEqual({ id, version: 3 });
+		expect(relay.artifact(id)!.versions.map((entry) => entry.version)).toEqual([2]);
+		await expect(readFile(cachedV3.path)).rejects.toThrow();
+		expect(await readFile(cachedV2.path)).toEqual(Buffer.from("# v2"));
+		const stateAfterLatest = await loadRemoteState(root, relay.base, id);
+		expect(stateAfterLatest).toBeDefined();
+		expect(stateAfterLatest!.version).toBe(2);
+
+		await expect(
+			deleteRemoteArtifact({ base: relay.base, root, id, version: 2 }),
+		).rejects.toThrow(/HTTP 409/);
+		expect(await loadRemoteState(root, relay.base, id)).toBeDefined();
+		expect(await readFile(cachedV2.path)).toEqual(Buffer.from("# v2"));
+
+		const deleted = await deleteRemoteArtifact({ base: relay.base, root, id });
+		expect(deleted).toEqual({ id });
+		expect(relay.artifact(id)).toBeUndefined();
+		expect(await loadRemoteState(root, relay.base, id)).toBeUndefined();
+		await expect(readdir(cacheDir)).rejects.toThrow();
+		await expect(readdir(join(root, ".remote-cache"))).resolves.toHaveLength(1);
+
+		await expect(
+			deleteRemoteArtifact({ base: relay.base, root, id }),
+		).rejects.toThrow(/not owned by this installation/);
+
+		const second = await publishRemote({
+			base: relay.base,
+			root,
+			title: "Gone remotely",
+			kind: "md",
+			data: data("# gone"),
+		});
+		const secondState = await loadRemoteState(root, relay.base, second.id);
+		const removed = await fetch(`${relay.base}/${second.id}`, {
+			method: "DELETE",
+			headers: { "X-Artifact-Write-Token": secondState!.writeToken },
+		});
+		expect(removed.status).toBe(204);
+		await expect(
+			deleteRemoteArtifact({ base: relay.base, root, id: second.id }),
+		).rejects.toThrow(/HTTP 404/);
+		expect(await loadRemoteState(root, relay.base, second.id)).toBeDefined();
+	} finally {
+		relay.stop();
+		await rm(root, { recursive: true, force: true });
+		await rm(foreignRoot, { recursive: true, force: true });
 	}
 });

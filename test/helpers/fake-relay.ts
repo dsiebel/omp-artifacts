@@ -178,6 +178,15 @@ export class FakeRelay {
 			return json({ id, version: versionNumber, url: `/a/${id}` }, 201);
 		}
 
+		if (segments.length === 1 && request.method === "DELETE") {
+			if (request.headers.get("x-artifact-write-token") !== artifact.writeToken) {
+				return new Response("invalid artifact authorization token", { status: 403 });
+			}
+			this.artifacts.delete(id);
+			this.order = this.order.filter((entry) => entry !== id);
+			return new Response(null, { status: 204 });
+		}
+
 		if (segments.length === 1 && request.method === "GET") {
 			return new Response("<!doctype html><title>artifact</title>", { headers: { "Content-Type": "text/html" } });
 		}
@@ -198,7 +207,7 @@ export class FakeRelay {
 			return this.rawResponse(blob);
 		}
 
-		if (segments.length === 4 && segments[1] === "v" && request.method === "DELETE") {
+		if (segments.length === 3 && segments[1] === "v" && request.method === "DELETE") {
 			if (request.headers.get("x-artifact-write-token") !== artifact.writeToken) {
 				return new Response("invalid artifact authorization token", { status: 403 });
 			}
