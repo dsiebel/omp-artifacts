@@ -222,6 +222,8 @@ test("artifacts tool validation errors do not contact the relay", async () => {
 			[{ action: "publish", title: "x", content: "a", kind: "exe" }, /unknown kind/],
 			[{ action: "publish", title: "x", content: "a", kind: "png" }, /requires `source`/],
 			[{ action: "publish", title: "x", content: "a", update: true }, /updates require/],
+			[{ action: "publish", title: "季度报告", content: "a" }, /title contains non-ASCII characters.*ASCII title/],
+			[{ action: "publish", title: "x", content: "a", note: "café" }, /note contains non-ASCII characters.*ASCII note/],
 			[{ action: "get" }, /requires an id/],
 			[{ action: "get", id: "aaaaaaaaaaaaaaaa", version: 0 }, /invalid version/],
 			[{ action: "nope" }, /unknown action/],
