@@ -75,7 +75,7 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
 ### Command
 
 `/artifact` is the single artifact command. Bare source argument publishes to the
-configured relay; subcommands list and open artifacts:
+configured relay; subcommands list, open, and delete artifacts:
 
 - `/artifact <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]`
   (or `/artifact publish <source> …`)
