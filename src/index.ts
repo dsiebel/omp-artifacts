@@ -7,15 +7,18 @@
  *           with none configured, publishing reports how to configure one.
  * State:    ~/.omp/artifacts/.remote/ (view keys + write tokens) and .remote-cache/
  *           (decrypted downloads); OMP_ARTIFACTS_DIR overrides the root.
+ * Bundles:  a directory source containing root index.html is zipped as kind `zip`;
+ *           plain .zip files publish as-is and are validated by the viewer.
  * Viewer:   served by the relay; run it locally with `cd relay && go run ./cmd/omp-relay`.
  */
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { artifactBaseFromRelayUrl, deleteRemoteArtifact, errMessage, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteBaseFromUrl, remoteViewerURL } from "./remote";
+import { createDirectoryZip } from "./zip";
 
 // ---------------------------------------------------------------- config
 
@@ -29,7 +32,7 @@ const ROOT =
 
 // ---------------------------------------------------------------- kinds
 
-export const KINDS = ["md", "html", "svg", "csv", "txt", "json", "png", "jpeg", "gif", "webp"] as const;
+export const KINDS = ["md", "html", "svg", "csv", "txt", "json", "png", "jpeg", "gif", "webp", "zip"] as const;
 export type Kind = (typeof KINDS)[number];
 
 const TEXT_KINDS: Record<string, true> = { md: true, html: true, svg: true, csv: true, txt: true, json: true };
@@ -49,6 +52,7 @@ const EXT_TO_KIND: Record<string, Kind> = {
 	".jpeg": "jpeg",
 	".gif": "gif",
 	".webp": "webp",
+	".zip": "zip",
 };
 
 const MAX_VERSION_BYTES = 32 * 1024 * 1024;
@@ -233,15 +237,39 @@ export async function publishCore(
 	} else {
 		const source = String(input.source);
 		const path = await resolveSourcePath(source, ctx);
-		let bytes: Uint8Array;
+		let sourceIsDirectory = false;
 		try {
-			bytes = new Uint8Array(await readFile(path));
-		} catch (err) {
-			throw new ArtifactError(`cannot read source ${source}${source.startsWith("local://") ? "" : ` (${path})`}: ${errMessage(err)}`);
+			sourceIsDirectory = (await stat(path)).isDirectory();
+		} catch {
+			// let readFile report a consistent missing/unreadable source error below
 		}
-		if (bytes.byteLength > MAX_VERSION_BYTES) throw new ArtifactError(`source exceeds ${humanBytes(MAX_VERSION_BYTES)}`);
-		kind = input.kind ? kindOrThrow(input.kind) : (EXT_TO_KIND[extname(path).toLowerCase()] ?? "md");
-		data = bytes;
+		if (sourceIsDirectory) {
+			const requested = input.kind ? kindOrThrow(input.kind) : "zip";
+			if (requested !== "zip") {
+				throw new ArtifactError(
+					`source ${source} is a directory; directories can only be published as kind "zip" (omit kind or pass kind "zip")`,
+				);
+			}
+			kind = "zip";
+			try {
+				data = await createDirectoryZip(path);
+			} catch (err) {
+				throw new ArtifactError(
+					`cannot bundle directory ${source}${source.startsWith("local://") ? "" : ` (${path})`}: ${errMessage(err)}`,
+				);
+			}
+			if (data.byteLength > MAX_VERSION_BYTES) throw new ArtifactError(`source exceeds ${humanBytes(MAX_VERSION_BYTES)}`);
+		} else {
+			let bytes: Uint8Array;
+			try {
+				bytes = new Uint8Array(await readFile(path));
+			} catch (err) {
+				throw new ArtifactError(`cannot read source ${source}${source.startsWith("local://") ? "" : ` (${path})`}: ${errMessage(err)}`);
+			}
+			if (bytes.byteLength > MAX_VERSION_BYTES) throw new ArtifactError(`source exceeds ${humanBytes(MAX_VERSION_BYTES)}`);
+			kind = input.kind ? kindOrThrow(input.kind) : (EXT_TO_KIND[extname(path).toLowerCase()] ?? "md");
+			data = bytes;
+		}
 	}
 
 	if (input.update && !input.id) {

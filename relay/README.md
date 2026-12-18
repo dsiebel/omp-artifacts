@@ -217,7 +217,7 @@ Create with `POST /a` or append with `PUT /a/<id>`:
 
 - `Content-Type: application/octet-stream`
 - `X-Artifact-Title: <title>` (1–200 printable characters; non-ASCII values may use RFC 8187 `UTF-8''<percent-encoded>` form)
-- `X-Artifact-Kind: md|html|svg|csv|txt|json|png|jpeg|gif|webp`
+- `X-Artifact-Kind: md|html|svg|csv|txt|json|png|jpeg|gif|webp|zip`
 - Optional `X-Artifact-Note` (up to 300 characters; same header encoding applies)
 - Body: `[12-byte IV][AES-256-GCM ciphertext+tag]` of the document bytes.
 
@@ -237,8 +237,15 @@ success.
 The client can form `https://relay.example.com/a/<id>#<base64url-key>` from the
 configured `https://relay.example.com/a` upload base. The viewer decrypts
 in-browser and renders markdown/CSV/JSON/images; HTML is rendered in a sandboxed
-iframe. Its chrome is a 44px top bar (title, kind, version menu, download, copy
-link, info) above a full-height content area. The relay serves
+iframe. `zip` bundles are parsed in the browser (STORE and DEFLATE entries,
+validating paths, entry count, sizes, and a root `index.html`), then rendered in
+the same sandboxed iframe; relative assets become `blob:` URLs and relative links
+between archive HTML pages navigate inside the frame through validated messages.
+ZIP bundles reject traversal, duplicate, absolute, or oversized paths/entries,
+hide the source toggle, and download as the original `.zip`. The viewer's CSP keeps
+external network loads blocked while allowing `blob:`/`data:` bundle assets. Its
+chrome is a 44px top bar (title, kind, version menu, download, copy link, info)
+above a full-height content area. The relay serves
 `internal/artifact/web/viewer.html` and `viewer.js` (inlining `chrome.css`); run the
 relay locally to preview viewer changes. Because `/raw` serves ciphertext, download
 and source view act on the decrypted bytes in the browser; decrypted HTML is never

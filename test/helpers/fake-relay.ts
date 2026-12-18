@@ -31,7 +31,7 @@ export interface RecordedRequest {
 
 const ALLOWED_KINDS: Record<string, true> = {
 	md: true, html: true, svg: true, csv: true, txt: true, json: true,
-	png: true, jpeg: true, gif: true, webp: true,
+	png: true, jpeg: true, gif: true, webp: true, zip: true,
 };
 
 function decodeHeaderValue(value: string): string {
