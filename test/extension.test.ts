@@ -211,6 +211,33 @@ test("artifacts tool publishes, updates, lists, and gets through the configured 
 	}
 });
 
+test("artifacts tool publishes non-ASCII titles and notes", async () => {
+	const relay = await new FakeRelay().start();
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { tool } = captureExtension();
+		const result = await runTool(tool, {
+			action: "publish",
+			title: "季度报告",
+			kind: "md",
+			content: "# 季度报告",
+			note: "café — 初版",
+		});
+		expect(result.isError).toBeUndefined();
+		const id = result.details!.id!;
+		expect(result.content[0].text).toContain('Published "季度报告" v1');
+		expect(relay.artifact(id)!.title).toBe("季度报告");
+		expect(relay.artifact(id)!.versions[0].note).toBe("café — 初版");
+
+		const fetched = await runTool(tool, { action: "get", id });
+		expect(fetched.isError).toBeUndefined();
+		expect(fetched.content[0].text).toContain('"季度报告" md v1');
+		expect(fetched.content[0].text).toContain("— café — 初版");
+	} finally {
+		relay.stop();
+	}
+});
+
 test("artifacts tool validation errors do not contact the relay", async () => {
 	const relay = await new FakeRelay().start();
 	try {
@@ -222,8 +249,7 @@ test("artifacts tool validation errors do not contact the relay", async () => {
 			[{ action: "publish", title: "x", content: "a", kind: "exe" }, /unknown kind/],
 			[{ action: "publish", title: "x", content: "a", kind: "png" }, /requires `source`/],
 			[{ action: "publish", title: "x", content: "a", update: true }, /updates require/],
-			[{ action: "publish", title: "季度报告", content: "a" }, /title contains non-ASCII characters.*ASCII title/],
-			[{ action: "publish", title: "x", content: "a", note: "café" }, /note contains non-ASCII characters.*ASCII note/],
+			[{ action: "publish", title: "x\nInjected", content: "a" }, /title contains control characters/],
 			[{ action: "get" }, /requires an id/],
 			[{ action: "get", id: "aaaaaaaaaaaaaaaa", version: 0 }, /invalid version/],
 			[{ action: "nope" }, /unknown action/],

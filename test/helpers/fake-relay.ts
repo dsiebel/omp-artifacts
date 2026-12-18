@@ -34,6 +34,11 @@ const ALLOWED_KINDS: Record<string, true> = {
 	png: true, jpeg: true, gif: true, webp: true,
 };
 
+function decodeHeaderValue(value: string): string {
+	if (!value.startsWith("UTF-8''")) return value;
+	return decodeURIComponent(value.slice("UTF-8''".length));
+}
+
 function json(value: unknown, status = 200): Response {
 	return new Response(JSON.stringify(value), {
 		status,
@@ -216,11 +221,17 @@ export class FakeRelay {
 			return new Response("Content-Type must be application/octet-stream", { status: 415 });
 		}
 		if (!body || body.byteLength < 28) return new Response("encrypted artifact is truncated", { status: 400 });
-		const title = (request.headers.get("x-artifact-title") ?? "").trim();
+		let title: string;
+		let note: string;
+		try {
+			title = decodeHeaderValue(request.headers.get("x-artifact-title") ?? "").trim();
+			note = decodeHeaderValue(request.headers.get("x-artifact-note") ?? "").trim();
+		} catch {
+			return new Response("malformed header encoding", { status: 400 });
+		}
 		if (!title) return new Response("X-Artifact-Title required", { status: 400 });
 		const kind = (request.headers.get("x-artifact-kind") ?? "").trim().toLowerCase();
 		if (!Object.hasOwn(ALLOWED_KINDS, kind)) return new Response("X-Artifact-Kind invalid", { status: 400 });
-		const note = (request.headers.get("x-artifact-note") ?? "").trim();
 		return { title, kind, note };
 	}
 

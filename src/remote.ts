@@ -72,13 +72,13 @@ export function errMessage(err: unknown): string {
 	return String(err);
 }
 
-function assertHeaderValue(field: string, value: string, header: string): void {
-	if (/[^\x00-\x7f]/.test(value)) {
-		throw new Error(`${field} contains non-ASCII characters, which cannot be sent in the ${header} HTTP header; use an ASCII ${field}`);
-	}
-	if (/[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
+function encodeHeaderValue(field: string, value: string, header: string): string {
+	if (/[\x00-\x1f\x7f]/.test(value)) {
 		throw new Error(`${field} contains control characters, which cannot be sent in the ${header} HTTP header`);
 	}
+	if (/^[\x20-\x7e]*$/.test(value)) return value;
+	const encoded = encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+	return `UTF-8''${encoded}`;
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -136,8 +136,8 @@ export function remoteViewerURL(base: string, id: string, key: string): string {
 
 export async function publishRemote(input: RemotePublishInput): Promise<RemotePublishResult> {
 	const note = input.note?.trim();
-	assertHeaderValue("title", input.title, "X-Artifact-Title");
-	if (note) assertHeaderValue("note", note, "X-Artifact-Note");
+	const titleHeader = encodeHeaderValue("title", input.title, "X-Artifact-Title");
+	const noteHeader = note ? encodeHeaderValue("note", note, "X-Artifact-Note") : "";
 	if (input.data.byteLength > MAX_REMOTE_BYTES) {
 		throw new Error(`remote artifact exceeds ${MAX_REMOTE_BYTES} bytes`);
 	}
@@ -154,9 +154,9 @@ export async function publishRemote(input: RemotePublishInput): Promise<RemotePu
 			method: "PUT",
 			headers: {
 				"Content-Type": "application/octet-stream",
-				"X-Artifact-Title": input.title,
+				"X-Artifact-Title": titleHeader,
 				"X-Artifact-Kind": input.kind,
-				...(note ? { "X-Artifact-Note": note } : {}),
+				...(noteHeader ? { "X-Artifact-Note": noteHeader } : {}),
 				"X-Artifact-Write-Token": existing.writeToken,
 			},
 			body: Buffer.from(sealed),
@@ -172,9 +172,9 @@ export async function publishRemote(input: RemotePublishInput): Promise<RemotePu
 			method: "POST",
 			headers: {
 				"Content-Type": "application/octet-stream",
-				"X-Artifact-Title": input.title,
+				"X-Artifact-Title": titleHeader,
 				"X-Artifact-Kind": input.kind,
-				...(note ? { "X-Artifact-Note": note } : {}),
+				...(noteHeader ? { "X-Artifact-Note": noteHeader } : {}),
 			},
 			body: Buffer.from(sealed),
 		});

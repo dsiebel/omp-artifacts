@@ -251,20 +251,71 @@ test("publishRemote reports the underlying request error instead of masking it",
 	}
 });
 
-test("publishRemote rejects non-ASCII and control characters in title and note headers", async () => {
+test("publishRemote encodes non-ASCII titles and notes and round-trips UTF-8 metadata", async () => {
+	const relay = await new FakeRelay().start();
+	const ownerRoot = await tempRoot();
+	const readerRoot = await tempRoot();
+	try {
+		const title = "季度报告";
+		const note = "café — v1";
+		const data = new TextEncoder().encode("# Report");
+		const created = await publishRemote({
+			base: relay.base,
+			root: ownerRoot,
+			title,
+			kind: "md",
+			note,
+			data,
+		});
+		const post = relay.requests.find((entry) => entry.method === "POST")!;
+		expect(post.headers["x-artifact-title"]).toBe(`UTF-8''${encodeURIComponent(title)}`);
+		expect(post.headers["x-artifact-note"]).toBe(`UTF-8''${encodeURIComponent(note)}`);
+		expect(relay.artifact(created.id)!.title).toBe(title);
+		expect(relay.artifact(created.id)!.versions[0].note).toBe(note);
+		const fetched = await getRemoteArtifact({ base: relay.base, root: readerRoot, link: created.url });
+		expect(fetched.manifest.title).toBe(title);
+		expect(fetched.version.title).toBe(title);
+		expect(fetched.version.note).toBe(note);
+
+		const updatedTitle = "季度报告 v2";
+		const updatedNote = "café — v2";
+		await publishRemote({
+			base: relay.base,
+			root: ownerRoot,
+			id: created.id,
+			title: updatedTitle,
+			kind: "md",
+			note: updatedNote,
+			data: new TextEncoder().encode("# Updated"),
+		});
+		const put = relay.requests.find((entry) => entry.method === "PUT")!;
+		expect(put.headers["x-artifact-title"]).toBe(`UTF-8''${encodeURIComponent(updatedTitle)}`);
+		expect(put.headers["x-artifact-note"]).toBe(`UTF-8''${encodeURIComponent(updatedNote)}`);
+		const latest = await getRemoteArtifact({ base: relay.base, root: readerRoot, link: created.url });
+		expect(latest.manifest.title).toBe(updatedTitle);
+		expect(latest.version.title).toBe(updatedTitle);
+		expect(latest.version.note).toBe(updatedNote);
+	} finally {
+		relay.stop();
+		await rm(ownerRoot, { recursive: true, force: true });
+		await rm(readerRoot, { recursive: true, force: true });
+	}
+});
+
+test("publishRemote rejects control characters in title and note headers", async () => {
 	const relay = await new FakeRelay().start();
 	const root = await tempRoot();
 	try {
 		const before = relay.requests.length;
 		const data = new TextEncoder().encode("# Report");
 		await expect(
-			publishRemote({ base: relay.base, root, title: "季度报告", kind: "md", data }),
-		).rejects.toThrow(/title contains non-ASCII characters.*X-Artifact-Title.*use an ASCII title/);
-		await expect(
-			publishRemote({ base: relay.base, root, title: "Report", kind: "md", note: "café", data }),
-		).rejects.toThrow(/note contains non-ASCII characters.*X-Artifact-Note.*use an ASCII note/);
-		await expect(
 			publishRemote({ base: relay.base, root, title: "Report\nInjected", kind: "md", data }),
+		).rejects.toThrow(/title contains control characters.*X-Artifact-Title/);
+		await expect(
+			publishRemote({ base: relay.base, root, title: "Report", kind: "md", note: "note\r\nInjected", data }),
+		).rejects.toThrow(/note contains control characters.*X-Artifact-Note/);
+		await expect(
+			publishRemote({ base: relay.base, root, title: "Report\x7f", kind: "md", data }),
 		).rejects.toThrow(/title contains control characters.*X-Artifact-Title/);
 		expect(relay.requests.length).toBe(before);
 	} finally {
