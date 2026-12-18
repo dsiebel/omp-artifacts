@@ -67,6 +67,20 @@ export interface RemoteGetResult {
 	path: string;
 }
 
+export function errMessage(err: unknown): string {
+	if (err instanceof Error) return err.message;
+	return String(err);
+}
+
+function assertHeaderValue(field: string, value: string, header: string): void {
+	if (/[^\x00-\x7f]/.test(value)) {
+		throw new Error(`${field} contains non-ASCII characters, which cannot be sent in the ${header} HTTP header; use an ASCII ${field}`);
+	}
+	if (/[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
+		throw new Error(`${field} contains control characters, which cannot be sent in the ${header} HTTP header`);
+	}
+}
+
 function isLoopbackHost(hostname: string): boolean {
 	return ["localhost", "127.0.0.1", "[::1]"].includes(hostname.toLowerCase());
 }
@@ -121,6 +135,9 @@ export function remoteViewerURL(base: string, id: string, key: string): string {
 }
 
 export async function publishRemote(input: RemotePublishInput): Promise<RemotePublishResult> {
+	const note = input.note?.trim();
+	assertHeaderValue("title", input.title, "X-Artifact-Title");
+	if (note) assertHeaderValue("note", note, "X-Artifact-Note");
 	if (input.data.byteLength > MAX_REMOTE_BYTES) {
 		throw new Error(`remote artifact exceeds ${MAX_REMOTE_BYTES} bytes`);
 	}
@@ -139,7 +156,7 @@ export async function publishRemote(input: RemotePublishInput): Promise<RemotePu
 				"Content-Type": "application/octet-stream",
 				"X-Artifact-Title": input.title,
 				"X-Artifact-Kind": input.kind,
-				...(input.note?.trim() ? { "X-Artifact-Note": input.note.trim() } : {}),
+				...(note ? { "X-Artifact-Note": note } : {}),
 				"X-Artifact-Write-Token": existing.writeToken,
 			},
 			body: Buffer.from(sealed),
@@ -157,7 +174,7 @@ export async function publishRemote(input: RemotePublishInput): Promise<RemotePu
 				"Content-Type": "application/octet-stream",
 				"X-Artifact-Title": input.title,
 				"X-Artifact-Kind": input.kind,
-				...(input.note?.trim() ? { "X-Artifact-Note": input.note.trim() } : {}),
+				...(note ? { "X-Artifact-Note": note } : {}),
 			},
 			body: Buffer.from(sealed),
 		});

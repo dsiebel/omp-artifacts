@@ -223,6 +223,56 @@ test("getRemoteArtifact decrypts viewer links, versions, holes, and caches files
 	}
 });
 
+test("publishRemote reports the underlying request error instead of masking it", async () => {
+	const root = await tempRoot();
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => {
+		throw new Error("getaddrinfo ENOTFOUND relay.example");
+	}) as typeof fetch;
+	try {
+		let caught: unknown;
+		try {
+			await publishRemote({
+				base: "https://relay.example/a",
+				root,
+				title: "Report",
+				kind: "md",
+				data: new TextEncoder().encode("# Report"),
+			});
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect((caught as Error).message).toBe("artifact relay request failed: getaddrinfo ENOTFOUND relay.example");
+		expect(String(caught)).not.toContain("errMessage is not defined");
+	} finally {
+		globalThis.fetch = originalFetch;
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("publishRemote rejects non-ASCII and control characters in title and note headers", async () => {
+	const relay = await new FakeRelay().start();
+	const root = await tempRoot();
+	try {
+		const before = relay.requests.length;
+		const data = new TextEncoder().encode("# Report");
+		await expect(
+			publishRemote({ base: relay.base, root, title: "季度报告", kind: "md", data }),
+		).rejects.toThrow(/title contains non-ASCII characters.*X-Artifact-Title.*use an ASCII title/);
+		await expect(
+			publishRemote({ base: relay.base, root, title: "Report", kind: "md", note: "café", data }),
+		).rejects.toThrow(/note contains non-ASCII characters.*X-Artifact-Note.*use an ASCII note/);
+		await expect(
+			publishRemote({ base: relay.base, root, title: "Report\nInjected", kind: "md", data }),
+		).rejects.toThrow(/title contains control characters.*X-Artifact-Title/);
+		expect(relay.requests.length).toBe(before);
+	} finally {
+		relay.stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("getRemoteArtifact rejects foreign links, wrong keys, and missing local state", async () => {
 	const relay = await new FakeRelay().start();
 	const ownerRoot = await tempRoot();
