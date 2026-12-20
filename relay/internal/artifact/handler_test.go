@@ -171,15 +171,18 @@ func TestWriteTokenAndVersionViewRoutes(t *testing.T) {
 
 	v2 := bytes.Repeat([]byte{0x22}, 28)
 	v3 := bytes.Repeat([]byte{0x33}, 28)
-	for label, body := range map[string][]byte{"v2": v2, "v3": v3} {
-		response := request(mux, http.MethodPut, "/a/"+created.ID, body, map[string]string{
-			"X-Artifact-Title":       "Report " + label,
+	for _, update := range []struct {
+		label string
+		body  []byte
+	}{{"v2", v2}, {"v3", v3}} {
+		response := request(mux, http.MethodPut, "/a/"+created.ID, update.body, map[string]string{
+			"X-Artifact-Title":       "Report " + update.label,
 			"X-Artifact-Kind":        "md",
-			"X-Artifact-Note":        label,
+			"X-Artifact-Note":        update.label,
 			"X-Artifact-Write-Token": created.WriteToken,
 		}, "application/octet-stream")
 		if response.Code != http.StatusCreated {
-			t.Fatalf("append %s status = %d; body=%q", label, response.Code, response.Body.String())
+			t.Fatalf("append %s status = %d; body=%q", update.label, response.Code, response.Body.String())
 		}
 	}
 	deleted := request(mux, http.MethodDelete, "/a/"+created.ID+"/v/2", nil, map[string]string{
