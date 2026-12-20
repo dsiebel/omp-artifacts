@@ -216,9 +216,9 @@ global; it never returns content keys or write tokens.
 Create with `POST /a` or append with `PUT /a/<id>`:
 
 - `Content-Type: application/octet-stream`
-- `X-Artifact-Title: <title>` (1–200 printable characters)
+- `X-Artifact-Title: <title>` (1–200 printable characters; non-ASCII values may use RFC 8187 `UTF-8''<percent-encoded>` form)
 - `X-Artifact-Kind: md|html|svg|csv|txt|json|png|jpeg|gif|webp`
-- Optional `X-Artifact-Note` (up to 300 characters)
+- Optional `X-Artifact-Note` (up to 300 characters; same header encoding applies)
 - Body: `[12-byte IV][AES-256-GCM ciphertext+tag]` of the document bytes.
 
 `POST /a` returns an id, version 1, and a fresh 16-byte base64url `writeToken`.

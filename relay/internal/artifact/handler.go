@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -217,8 +219,27 @@ func (h *Handler) readSealedBody(w http.ResponseWriter, r *http.Request) ([]byte
 	return data, true
 }
 
+func decodeHeaderValue(header, value string) (string, error) {
+	const prefix = "UTF-8''"
+	if len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
+		decoded, err := url.PathUnescape(value[len(prefix):])
+		if err != nil {
+			return "", fmt.Errorf("%s has malformed percent-encoding", header)
+		}
+		if !utf8.ValidString(decoded) {
+			return "", fmt.Errorf("%s is not valid UTF-8", header)
+		}
+		return decoded, nil
+	}
+	return value, nil
+}
+
 func artifactHeaders(r *http.Request) (string, string, string, error) {
-	title := strings.TrimSpace(artifactTitleControl.ReplaceAllString(r.Header.Get("X-Artifact-Title"), ""))
+	rawTitle, err := decodeHeaderValue("X-Artifact-Title", r.Header.Get("X-Artifact-Title"))
+	if err != nil {
+		return "", "", "", err
+	}
+	title := strings.TrimSpace(artifactTitleControl.ReplaceAllString(rawTitle, ""))
 	if title == "" || !utf8.ValidString(title) || len([]rune(title)) > 200 {
 		return "", "", "", errors.New("X-Artifact-Title must contain 1 to 200 printable characters")
 	}
@@ -226,7 +247,14 @@ func artifactHeaders(r *http.Request) (string, string, string, error) {
 	if _, ok := allowedKinds[kind]; !ok {
 		return "", "", "", errors.New("X-Artifact-Kind must be one of md, html, svg, csv, txt, json, png, jpeg, gif, webp")
 	}
-	note := strings.TrimSpace(artifactTitleControl.ReplaceAllString(r.Header.Get("X-Artifact-Note"), ""))
+	rawNote, err := decodeHeaderValue("X-Artifact-Note", r.Header.Get("X-Artifact-Note"))
+	if err != nil {
+		return "", "", "", err
+	}
+	note := strings.TrimSpace(artifactTitleControl.ReplaceAllString(rawNote, ""))
+	if !utf8.ValidString(note) {
+		return "", "", "", errors.New("X-Artifact-Note must be valid UTF-8")
+	}
 	if len([]rune(note)) > 300 {
 		return "", "", "", errors.New("X-Artifact-Note cannot exceed 300 characters")
 	}

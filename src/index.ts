@@ -15,7 +15,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { homedir } from "node:os";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { artifactBaseFromRelayUrl, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteBaseFromUrl, remoteViewerURL } from "./remote";
+import { artifactBaseFromRelayUrl, errMessage, getRemoteArtifact, listRemote, loadRemoteState, publishRemote, remoteBaseFromUrl, remoteViewerURL } from "./remote";
 
 // ---------------------------------------------------------------- config
 
@@ -56,12 +56,6 @@ const MAX_INLINE_BYTES = 2 * 1024 * 1024;
 const MAX_GET_INLINE = 64 * 1024;
 
 export class ArtifactError extends Error {}
-
-function errMessage(err: unknown): string {
-	// single error-formatting contract for every catch in this file
-	if (err instanceof Error) return err.message;
-	return String(err);
-}
 
 function humanBytes(n: number): string {
 	if (n < 1024) return `${n} B`;

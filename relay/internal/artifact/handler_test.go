@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -85,6 +86,42 @@ func TestUploadRejectsInvalidMetadataAndBody(t *testing.T) {
 			wantStatus:  http.StatusBadRequest,
 		},
 		{
+			name:        "malformed title percent encoding",
+			contentType: "application/octet-stream",
+			body:        validBody,
+			headers:     map[string]string{"X-Artifact-Title": "UTF-8''%E5%AD%ZZ", "X-Artifact-Kind": "md"},
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "invalid UTF-8 in decoded title",
+			contentType: "application/octet-stream",
+			body:        validBody,
+			headers:     map[string]string{"X-Artifact-Title": "UTF-8''%C3%28", "X-Artifact-Kind": "md"},
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "malformed note percent encoding",
+			contentType: "application/octet-stream",
+			body:        validBody,
+			headers: map[string]string{
+				"X-Artifact-Title": "Report",
+				"X-Artifact-Kind":  "md",
+				"X-Artifact-Note":  "UTF-8''%ZZ",
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:        "invalid UTF-8 in decoded note",
+			contentType: "application/octet-stream",
+			body:        validBody,
+			headers: map[string]string{
+				"X-Artifact-Title": "Report",
+				"X-Artifact-Kind":  "md",
+				"X-Artifact-Note":  "UTF-8''%C3%28",
+			},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
 			name:        "body over upload limit",
 			contentType: "application/octet-stream",
 			body:        bytes.Repeat([]byte{1}, 65),
@@ -124,6 +161,77 @@ func TestUploadRejectsInvalidMetadataAndBody(t *testing.T) {
 	raw, status := get(mux, "/a/"+receipt.ID+"/raw")
 	if status != http.StatusOK || !bytes.Equal([]byte(raw), validBody) {
 		t.Fatalf("raw upload status=%d bytes=%x", status, raw)
+	}
+}
+
+func TestArtifactHeadersDecodeUTF8PercentEncoding(t *testing.T) {
+	mux := newTestMux(t, 1<<20, 1<<20, 20)
+	body := bytes.Repeat([]byte{0x42}, 28)
+	title := "季度报告"
+	note := "café — 初版"
+	encoded := func(value string) string {
+		return "UTF-8''" + url.PathEscape(value)
+	}
+
+	created := request(mux, http.MethodPost, "/a", body, map[string]string{
+		"X-Artifact-Title": encoded(title),
+		"X-Artifact-Kind":  "md",
+		"X-Artifact-Note":  encoded(note),
+	}, "application/octet-stream")
+	if created.Code != http.StatusCreated {
+		t.Fatalf("encoded create status = %d; body=%q", created.Code, created.Body.String())
+	}
+	receipt := decode[uploadReceipt](t, created)
+	metaBytes, status := get(mux, "/a/"+receipt.ID+"/meta")
+	if status != http.StatusOK {
+		t.Fatalf("encoded create metadata status = %d", status)
+	}
+	manifest := decode[artifactManifest](t, metaBytes)
+	if manifest.Title != title || manifest.Kind != "md" || len(manifest.Versions) != 1 ||
+		manifest.Versions[0].Title != title || manifest.Versions[0].Note != note {
+		t.Fatalf("encoded create metadata = %+v", manifest)
+	}
+
+	rawTitle := "季度报告 v2"
+	rawNote := "café — 更新"
+	updated := request(mux, http.MethodPut, "/a/"+receipt.ID, body, map[string]string{
+		"X-Artifact-Title":       rawTitle,
+		"X-Artifact-Kind":        "md",
+		"X-Artifact-Note":        rawNote,
+		"X-Artifact-Write-Token": receipt.WriteToken,
+	}, "application/octet-stream")
+	if updated.Code != http.StatusCreated {
+		t.Fatalf("raw UTF-8 update status = %d; body=%q", updated.Code, updated.Body.String())
+	}
+	metaBytes, status = get(mux, "/a/"+receipt.ID+"/meta")
+	if status != http.StatusOK {
+		t.Fatalf("raw UTF-8 update metadata status = %d", status)
+	}
+	manifest = decode[artifactManifest](t, metaBytes)
+	if manifest.Title != rawTitle || len(manifest.Versions) != 2 ||
+		manifest.Versions[1].Title != rawTitle || manifest.Versions[1].Note != rawNote {
+		t.Fatalf("raw UTF-8 update metadata = %+v", manifest)
+	}
+
+	encodedUpdateTitle := "季度报告 v3"
+	encodedUpdateNote := "café — 再更新"
+	encodedUpdate := request(mux, http.MethodPut, "/a/"+receipt.ID, body, map[string]string{
+		"X-Artifact-Title":       encoded(encodedUpdateTitle),
+		"X-Artifact-Kind":        "md",
+		"X-Artifact-Note":        encoded(encodedUpdateNote),
+		"X-Artifact-Write-Token": receipt.WriteToken,
+	}, "application/octet-stream")
+	if encodedUpdate.Code != http.StatusCreated {
+		t.Fatalf("encoded update status = %d; body=%q", encodedUpdate.Code, encodedUpdate.Body.String())
+	}
+	metaBytes, status = get(mux, "/a/"+receipt.ID+"/meta")
+	if status != http.StatusOK {
+		t.Fatalf("encoded update metadata status = %d", status)
+	}
+	manifest = decode[artifactManifest](t, metaBytes)
+	if manifest.Title != encodedUpdateTitle || len(manifest.Versions) != 3 ||
+		manifest.Versions[2].Title != encodedUpdateTitle || manifest.Versions[2].Note != encodedUpdateNote {
+		t.Fatalf("encoded update metadata = %+v", manifest)
 	}
 }
 
@@ -299,6 +407,7 @@ type artifactManifest struct {
 	Kind     string `json:"kind"`
 	Versions []struct {
 		Version int    `json:"version"`
+		Title   string `json:"title"`
 		Note    string `json:"note"`
 	} `json:"versions"`
 }
