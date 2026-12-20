@@ -305,3 +305,98 @@ test("/artifact command publishes a quoted file path, lists it, and reports the 
 		await rm(workspace, { recursive: true, force: true });
 	}
 });
+
+test("artifacts tool deletes versions and whole artifacts with validation", async () => {
+	const relay = await new FakeRelay().start();
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { tool } = captureExtension();
+		const first = await runTool(tool, {
+			action: "publish",
+			title: "Deletable",
+			kind: "md",
+			content: "# v1",
+		});
+		expect(first.isError).toBeUndefined();
+		const id = first.details!.id!;
+		const second = await runTool(tool, {
+			action: "publish",
+			title: "Deletable",
+			kind: "md",
+			content: "# v2",
+			id,
+		});
+		expect(second.isError).toBeUndefined();
+		expect(second.details).toMatchObject({ id, version: 2 });
+
+		const cached = await runTool(tool, { action: "get", id, version: 1 });
+		expect(cached.isError).toBeUndefined();
+		const cachedPath = cached.details!.path!;
+
+		const missingId = await runTool(tool, { action: "delete" });
+		expect(missingId.isError).toBe(true);
+		expect(missingId.content[0].text).toMatch(/delete requires an artifact `id`/);
+		const badVersion = await runTool(tool, { action: "delete", id, version: 0 });
+		expect(badVersion.isError).toBe(true);
+		expect(badVersion.content[0].text).toMatch(/invalid version/);
+
+		const deletedVersion = await runTool(tool, { action: "delete", id, version: 1 });
+		expect(deletedVersion.isError).toBeUndefined();
+		expect(deletedVersion.content[0].text).toBe(`Deleted remote artifact version v1 ${id}`);
+		expect(deletedVersion.details).toEqual({ id, version: 1 });
+		expect(relay.artifact(id)!.versions.map((entry) => entry.version)).toEqual([2]);
+		await expect(readFile(cachedPath)).rejects.toThrow();
+
+		const deleted = await runTool(tool, { action: "delete", id });
+		expect(deleted.isError).toBeUndefined();
+		expect(deleted.content[0].text).toBe(`Deleted remote artifact ${id}`);
+		expect(deleted.details).toEqual({ id });
+		expect(relay.artifact(id)).toBeUndefined();
+
+		const again = await runTool(tool, { action: "delete", id });
+		expect(again.isError).toBe(true);
+		expect(again.content[0].text).toMatch(/not owned by this installation/);
+	} finally {
+		relay.stop();
+	}
+});
+
+test("/artifact delete removes versions and artifacts and reports errors", async () => {
+	const relay = await new FakeRelay().start();
+	const workspace = await mkdtemp(join(tmpdir(), "omp-artifacts-delete-cwd-"));
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { tool, command } = captureExtension();
+		const sourcePath = join(workspace, "report.md");
+		await writeFile(sourcePath, "# v1");
+		const { ctx, notices } = makeCtx(workspace);
+		await command.handler(`"${sourcePath}" --title "Command Delete"`, ctx);
+		const id = /Remote ID: (\S+)/.exec(notices[0])?.[1];
+		expect(id).toBeDefined();
+		await command.handler(`"${sourcePath}" --title "Command Delete" --id ${id}`, ctx);
+		expect(notices).toHaveLength(2);
+
+		const cached = await runTool(tool, { action: "get", id, version: 1 });
+		expect(cached.isError).toBeUndefined();
+		const cachedPath = cached.details!.path!;
+
+		await command.handler("delete", ctx);
+		expect(notices[notices.length - 1]).toMatch(/requires an artifact id/);
+		await command.handler(`delete ${id} --version 0`, ctx);
+		expect(notices[notices.length - 1]).toMatch(/invalid version/);
+		await command.handler(`delete ${id} --version`, ctx);
+		expect(notices[notices.length - 1]).toMatch(/invalid version/);
+
+		await command.handler(`delete ${id} --version 1`, ctx);
+		expect(notices[notices.length - 1]).toBe(`Deleted remote artifact version v1 ${id}`);
+		expect(relay.artifact(id)!.versions.map((entry) => entry.version)).toEqual([2]);
+		await expect(readFile(cachedPath)).rejects.toThrow();
+
+		await command.handler(`delete ${id}`, ctx);
+		expect(notices[notices.length - 1]).toBe(`Deleted remote artifact ${id}`);
+		expect(relay.artifact(id)).toBeUndefined();
+	} finally {
+		relay.stop();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
