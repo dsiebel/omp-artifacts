@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.1.0](https://github.com/dsiebel/omp-artifacts/compare/v2.0.1...v2.1.0) (2026-12-20)
+
+
+### Features
+
+* add artifact and version deletion to tool and command ([#36](https://github.com/dsiebel/omp-artifacts/issues/36)) ([7caa5ff](https://github.com/dsiebel/omp-artifacts/commit/7caa5ff1f420c2adb0e3bbeb716a5940553edd0d))
+* publish directory bundles as zip artifacts with viewer support ([#37](https://github.com/dsiebel/omp-artifacts/issues/37)) ([d605a0b](https://github.com/dsiebel/omp-artifacts/commit/d605a0b3d963c9beda4e8279b1d231117ba6df62))
+
+
+### Bug Fixes
+
+* surface relay request errors and support UTF-8 artifact titles and notes ([#35](https://github.com/dsiebel/omp-artifacts/issues/35)) ([5d13a5a](https://github.com/dsiebel/omp-artifacts/commit/5d13a5ace6c24e7706324a82455f9193fb59b228))
+
 ## [2.0.1](https://github.com/dsiebel/omp-artifacts/compare/v2.0.0...v2.0.1) (2026-12-15)
 
 

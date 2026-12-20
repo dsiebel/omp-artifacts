@@ -1,6 +1,6 @@
 {
   "name": "omp-artifacts",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Versioned artifact publishing to a relay, with agent tools and a browser viewer for omp",
   "type": "module",
   "license": "MIT",
