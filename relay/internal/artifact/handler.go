@@ -45,7 +45,7 @@ func viewerPage() ([]byte, error) {
 
 var allowedKinds = map[string]struct{}{
 	"md": {}, "html": {}, "svg": {}, "csv": {}, "txt": {}, "json": {},
-	"png": {}, "jpeg": {}, "gif": {}, "webp": {},
+	"png": {}, "jpeg": {}, "gif": {}, "webp": {}, "zip": {},
 }
 var artifactTitleControl = regexp.MustCompile(`[\x00-\x1f\x7f]`)
 
@@ -245,7 +245,7 @@ func artifactHeaders(r *http.Request) (string, string, string, error) {
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Artifact-Kind")))
 	if _, ok := allowedKinds[kind]; !ok {
-		return "", "", "", errors.New("X-Artifact-Kind must be one of md, html, svg, csv, txt, json, png, jpeg, gif, webp")
+		return "", "", "", errors.New("X-Artifact-Kind must be one of md, html, svg, csv, txt, json, png, jpeg, gif, webp, zip")
 	}
 	rawNote, err := decodeHeaderValue("X-Artifact-Note", r.Header.Get("X-Artifact-Note"))
 	if err != nil {
@@ -352,7 +352,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' blob: data:; style-src 'self' 'unsafe-inline' blob: data:; img-src 'self' data: blob:; font-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(page)
 }

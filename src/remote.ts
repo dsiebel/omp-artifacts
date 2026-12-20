@@ -8,7 +8,7 @@ const MAX_REMOTE_BYTES = 32 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 const REMOTE_EXT: Record<string, string> = {
 	md: "md", html: "html", svg: "svg", csv: "csv", txt: "txt", json: "json",
-	png: "png", jpeg: "jpg", gif: "gif", webp: "webp",
+	png: "png", jpeg: "jpg", gif: "gif", webp: "webp", zip: "zip",
 };
 
 export interface RemoteVersion {

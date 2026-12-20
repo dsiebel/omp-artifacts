@@ -1,8 +1,9 @@
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FakeRelay } from "./helpers/fake-relay";
+import { makeZip, readZip } from "./helpers/zip";
 
 interface ConfigEntry {
 	configured: boolean;
@@ -54,7 +55,7 @@ delete process.env.OMP_ARTIFACTS_REMOTE_URL;
 // Static import would run before mock.module and OMP_ARTIFACTS_DIR setup, baking in the host defaults.
 const extensionModule = await import("../src/index.ts");
 const artifactsExtension = extensionModule.default;
-const { relayBase } = extensionModule.__internals;
+const { relayBase, publishCore } = extensionModule.__internals;
 
 afterAll(async () => {
 	await rm(root, { recursive: true, force: true });
@@ -395,6 +396,187 @@ test("/artifact delete removes versions and artifacts and reports errors", async
 		await command.handler(`delete ${id}`, ctx);
 		expect(notices[notices.length - 1]).toBe(`Deleted remote artifact ${id}`);
 		expect(relay.artifact(id)).toBeUndefined();
+	} finally {
+		relay.stop();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+
+async function decryptSealed(sealed: Uint8Array, rawKey: Uint8Array): Promise<Uint8Array> {
+	const key = await crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["decrypt"]);
+	return new Uint8Array(
+		await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.subarray(0, 12) }, key, sealed.subarray(12)),
+	);
+}
+
+async function makeSiteDir(parent: string, name: string): Promise<string> {
+	const dir = join(parent, name);
+	await mkdir(join(dir, "assets"), { recursive: true });
+	await mkdir(join(dir, "docs"), { recursive: true });
+	await writeFile(join(dir, "index.html"), "<h1>Root</h1>");
+	await writeFile(join(dir, "docs", "study.html"), '<a href="../index.html">Back</a>');
+	await writeFile(join(dir, "assets", "style.css"), "body{color:#222}");
+	await writeFile(join(dir, "assets", "logo.bin"), Buffer.from([1, 2, 3, 4, 5]));
+	return dir;
+}
+
+test("publishCore bundles a directory with sorted zip entries and defaults to kind zip", async () => {
+	const relay = await new FakeRelay().start();
+	const workspace = await mkdtemp(join(tmpdir(), "omp-artifacts-zip-core-"));
+	try {
+		const dir = await makeSiteDir(workspace, "site");
+		const out = await publishCore({ title: "Core Site", source: dir }, makeCtx(workspace).ctx, relay.base);
+		expect(out.details).toMatchObject({ kind: "zip", version: 1 });
+		const artifact = relay.artifact(out.id)!;
+		expect(artifact.kind).toBe("zip");
+		const post = relay.requests.find((entry) => entry.method === "POST")!;
+		expect(post.headers["x-artifact-kind"]).toBe("zip");
+		const zipBytes = await decryptSealed(post.body!, new Uint8Array(Buffer.from(out.url.split("#")[1], "base64url")));
+		expect(zipBytes.byteLength).toBe(out.details.bytes);
+		const entries = readZip(zipBytes);
+		expect(entries.map((entry) => entry.path)).toEqual([
+			"assets/logo.bin",
+			"assets/style.css",
+			"docs/study.html",
+			"index.html",
+		]);
+		expect(entries.every((entry) => (entry.flags & 0x0800) !== 0)).toBe(true);
+		expect(new TextDecoder().decode(entries.find((entry) => entry.path === "index.html")!.data)).toBe("<h1>Root</h1>");
+		expect(new TextDecoder().decode(entries.find((entry) => entry.path === "docs/study.html")!.data)).toContain(
+			'../index.html',
+		);
+		expect(entries.find((entry) => entry.path === "assets/logo.bin")!.data).toEqual(
+			new Uint8Array([1, 2, 3, 4, 5]),
+		);
+	} finally {
+		relay.stop();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+test("artifacts tool publishes a directory as zip and get caches the bundle with .zip extension", async () => {
+	const relay = await new FakeRelay().start();
+	const workspace = await mkdtemp(join(tmpdir(), "omp-artifacts-zip-tool-"));
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { tool } = captureExtension();
+		const dir = await makeSiteDir(workspace, "tool-site");
+		const result = await runTool(tool, { action: "publish", title: "Tool Site", source: dir });
+		expect(result.isError).toBeUndefined();
+		expect(result.details).toMatchObject({ kind: "zip", version: 1 });
+		const id = result.details!.id!;
+		expect(result.content[0].text).toContain("(zip,");
+		expect(relay.artifact(id)!.kind).toBe("zip");
+		const post = relay.requests.find((entry) => entry.method === "POST")!;
+		const zipBytes = await decryptSealed(post.body!, new Uint8Array(Buffer.from(result.details!.url!.split("#")[1], "base64url")));
+		expect(readZip(zipBytes).map((entry) => entry.path)).toContain("index.html");
+
+		const got = await runTool(tool, { action: "get", id });
+		expect(got.isError).toBeUndefined();
+		expect(got.content[0].text).toContain("(binary zip)");
+		expect(got.details!.path!.endsWith(".zip")).toBe(true);
+		expect(await readFile(got.details!.path!)).toEqual(Buffer.from(zipBytes));
+	} finally {
+		relay.stop();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+test("/artifact command publishes a directory with explicit kind zip", async () => {
+	const relay = await new FakeRelay().start();
+	const workspace = await mkdtemp(join(tmpdir(), "omp-artifacts-zip-command-"));
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { command } = captureExtension();
+		const dir = await makeSiteDir(workspace, "command-site");
+		const { ctx, notices } = makeCtx(workspace);
+		await command.handler(`"${dir}" --title "Command Site" --kind zip`, ctx);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain('Published "Command Site" v1 (zip,');
+		const id = /Remote ID: (\S+)/.exec(notices[0])?.[1];
+		expect(id).toBeDefined();
+		expect(relay.artifact(id!)!.kind).toBe("zip");
+	} finally {
+		relay.stop();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+test("directory publishing rejects missing index, non-zip kinds, symlinks, inline content, and excess entries", async () => {
+	const relay = await new FakeRelay().start();
+	const workspace = await mkdtemp(join(tmpdir(), "omp-artifacts-zip-errors-"));
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { tool } = captureExtension();
+		const before = relay.requests.length;
+
+		const noIndex = join(workspace, "no-index");
+		await mkdir(noIndex);
+		await writeFile(join(noIndex, "page.html"), "<h1>No index</h1>");
+		const missing = await runTool(tool, { action: "publish", title: "Missing", source: noIndex });
+		expect(missing.isError).toBe(true);
+		expect(missing.content[0].text).toContain("root index.html");
+
+		const site = await makeSiteDir(workspace, "site");
+		const wrongKind = await runTool(tool, { action: "publish", title: "Wrong", source: site, kind: "md" });
+		expect(wrongKind.isError).toBe(true);
+		expect(wrongKind.content[0].text).toContain('kind "zip"');
+
+		const inline = await runTool(tool, { action: "publish", title: "Inline", content: "hello", kind: "zip" });
+		expect(inline.isError).toBe(true);
+		expect(inline.content[0].text).toMatch(/requires `source`/);
+
+		if (process.platform !== "win32") {
+			const linked = join(workspace, "linked");
+			await mkdir(linked);
+			await writeFile(join(linked, "index.html"), "<h1>Root</h1>");
+			await symlink(join(site, "index.html"), join(linked, "linked.html"));
+			const symlinkResult = await runTool(tool, { action: "publish", title: "Link", source: linked });
+			expect(symlinkResult.isError).toBe(true);
+			expect(symlinkResult.content[0].text).toContain("symlink");
+		}
+
+		const tooMany = join(workspace, "too-many");
+		await mkdir(tooMany);
+		await writeFile(join(tooMany, "index.html"), "<h1>Root</h1>");
+		for (let i = 0; i < 2000; i++) {
+			await writeFile(join(tooMany, `f${String(i).padStart(4, "0")}.txt`), "x");
+		}
+		const limit = await runTool(tool, { action: "publish", title: "Too Many", source: tooMany });
+		expect(limit.isError).toBe(true);
+		expect(limit.content[0].text).toContain("maximum of 2000 files");
+
+		expect(relay.requests.length).toBe(before);
+	} finally {
+		relay.stop();
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+test("a plain .zip file source publishes as-is with auto or explicit zip kind", async () => {
+	const relay = await new FakeRelay().start();
+	const workspace = await mkdtemp(join(tmpdir(), "omp-artifacts-zip-file-"));
+	try {
+		process.env.OMP_ARTIFACTS_REMOTE_URL = relay.base;
+		const { tool } = captureExtension();
+		const zipBytes = makeZip([{ path: "index.html", data: "<h1>Raw Zip</h1>", method: 8 }]);
+		const path = join(workspace, "bundle.zip");
+		await writeFile(path, zipBytes);
+
+		const auto = await runTool(tool, { action: "publish", title: "Auto Zip", source: path });
+		expect(auto.isError).toBeUndefined();
+		expect(auto.details).toMatchObject({ kind: "zip", version: 1 });
+		const explicit = await runTool(tool, { action: "publish", title: "Explicit Zip", source: path, kind: "zip" });
+		expect(explicit.isError).toBeUndefined();
+		expect(explicit.details).toMatchObject({ kind: "zip", version: 1 });
+
+		for (const result of [auto, explicit]) {
+			const id = result.details!.id!;
+			const got = await runTool(tool, { action: "get", id });
+			expect(got.isError).toBeUndefined();
+			expect(await readFile(got.details!.path!)).toEqual(Buffer.from(zipBytes));
+		}
 	} finally {
 		relay.stop();
 		await rm(workspace, { recursive: true, force: true });

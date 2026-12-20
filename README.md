@@ -64,7 +64,10 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
     a versioned artifact on the configured relay (`OMP_ARTIFACTS_REMOTE_URL`,
     `share.serverUrl`, or `collab.relayUrl`). With no relay configured it fails and
     names the options. Supported kinds: `md`, `html`, `svg`, `csv`, `txt`, `json`,
-    `png`, `jpeg`, `gif`, `webp`. Use `id` to add a version.
+    `png`, `jpeg`, `gif`, `webp`, `zip`. Use `id` to add a version. A directory
+    `source` must contain a root `index.html`; it is bundled deterministically as
+    kind `zip` (omit `kind` or pass `kind: "zip"`), while a plain `.zip` file is
+    published as-is and validated by the viewer.
   - `list` (default) — public relay metadata.
   - `get` — decrypt an artifact this installation has the key for, or one named by a
     viewer link.
@@ -78,7 +81,8 @@ omp plugin install 'https://github.com/dsiebel/omp-artifacts.git#v1.0.0'
 configured relay; subcommands list, open, and delete artifacts:
 
 - `/artifact <path|local://name> [--title T] [--kind K] [--id ID] [--note N] [--update]`
-  (or `/artifact publish <source> …`)
+  (or `/artifact publish <source> …`); a directory source containing root
+  `index.html` becomes a `zip` bundle
 - `/artifact list [--limit N] [--cursor C]` lists the relay.
 - `/artifact open <id>` opens an artifact this installation holds a viewing key for.
 - `/artifact delete <id> [--version N]` deletes an owned artifact, or one version,
@@ -112,6 +116,16 @@ The extension saves the AES key and per-artifact write token in owner-only files
 under `~/.omp/artifacts/.remote/`; those credentials are not included in the
 returned viewer link. The relay returns random ids, so pass the remote id to add a
 version.
+
+Directory sources publish as multi-file `zip` artifacts. The directory must
+contain a root `index.html`; all regular files are packed in sorted order with
+forward-slash relative paths. Symlinks and special files are rejected, and a
+bundle is limited to 2,000 entries and 32 MiB uncompressed and archived. The
+viewer unpacks the bundle in the browser and renders `index.html` in a sandboxed
+iframe, rewriting relative CSS/script/image/font/media references and resolving
+relative links between HTML pages so multi-page reports keep working without
+external network access. For `zip` artifacts the source toggle is hidden and
+download serves the original `.zip`.
 
 `/artifact list` lists the relay. Listing exposes global
 metadata (titles, kinds, notes, and version history) to all relay clients; content

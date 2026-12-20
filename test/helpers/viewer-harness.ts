@@ -12,6 +12,7 @@ export class FakeNode {
 	download = "";
 	title = "";
 	srcdoc = "";
+	contentWindow: unknown = null;
 	open = true;
 	value = "";
 	rel = "";
@@ -96,7 +97,9 @@ export class FakeDocument {
 	}
 
 	createElement(tag: string): FakeNode {
-		return new FakeNode(tag);
+		const node = new FakeNode(tag);
+		if (tag.toLowerCase() === "iframe") node.contentWindow = { iframe: node };
+		return node;
 	}
 
 	createTextNode(text: string): FakeNode {
@@ -106,6 +109,26 @@ export class FakeDocument {
 	addEventListener(): void {}
 	querySelectorAll(): FakeNode[] {
 		return [];
+	}
+}
+
+export class FakeWindow {
+	private readonly listeners = new Map<string, Array<(event?: unknown) => void>>();
+
+	matchMedia(): { matches: boolean; addEventListener(): void } {
+		return { matches: true, addEventListener() {} };
+	}
+
+	addEventListener(type: string, listener: (event?: unknown) => void): void {
+		const existing = this.listeners.get(type) ?? [];
+		existing.push(listener);
+		this.listeners.set(type, existing);
+	}
+
+	dispatchMessage(data: unknown, source: unknown, origin = "null"): void {
+		for (const listener of [...(this.listeners.get("message") ?? [])]) {
+			listener({ data, source, origin });
+		}
 	}
 }
 
@@ -120,6 +143,8 @@ export interface ViewerResult {
 	document: FakeDocument;
 	nodes: Record<string, FakeNode>;
 	fetches: string[];
+	window: FakeWindow;
+	blobs: Map<string, Blob>;
 }
 
 const VIEWER_IDS = [
@@ -144,9 +169,7 @@ export async function runViewer(fixture: ViewerFixture): Promise<ViewerResult> {
 		hash: fixture.hash,
 		href: `https://relay.example${fixture.pathname}${fixture.hash}`,
 	};
-	const window = {
-		matchMedia: () => ({ matches: true, addEventListener() {} }),
-	};
+	const window = new FakeWindow();
 	const navigator = { clipboard: { writeText: async () => {} } };
 	const fetches: string[] = [];
 	const fetchStub = async (input: string | URL | Request): Promise<Response> => {
@@ -165,7 +188,15 @@ export async function runViewer(fixture: ViewerFixture): Promise<ViewerResult> {
 			headers: { "Content-Type": "application/octet-stream" },
 		});
 	};
-	const blobUrls = { createObjectURL: () => "blob:test" };
+	const blobs = new Map<string, Blob>();
+	const blobUrls = {
+		createObjectURL: (blob: Blob) => {
+			const url = blobs.size === 0 ? "blob:test" : `blob:test-${blobs.size + 1}`;
+			blobs.set(url, blob);
+			return url;
+		},
+		revokeObjectURL: () => {},
+	};
 	const script = await readFile(
 		join(import.meta.dir, "../../relay/internal/artifact/web/viewer.js"),
 		"utf8",
@@ -199,13 +230,24 @@ export async function runViewer(fixture: ViewerFixture): Promise<ViewerResult> {
 	const deadline = Date.now() + 3000;
 	while (Date.now() < deadline) {
 		if (nodes.status.className.split(/\s+/).includes("error") || !nodes.raw.hidden) {
-			return { document, nodes, fetches };
+			return { document, nodes, fetches, window, blobs };
 		}
 		const { promise, resolve } = Promise.withResolvers<void>();
 		setTimeout(resolve, 2);
 		await promise;
 	}
 	throw new Error(`viewer did not settle; status=${nodes.status.textContent}`);
+}
+
+export async function waitFor(predicate: () => boolean, timeout = 3000): Promise<void> {
+	const deadline = Date.now() + timeout;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, 2);
+		await promise;
+	}
+	throw new Error("condition was not met before timeout");
 }
 
 export function findByTag(root: FakeNode, tag: string): FakeNode[] {

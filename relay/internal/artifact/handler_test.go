@@ -369,6 +369,29 @@ func TestWriteTokenAndVersionViewRoutes(t *testing.T) {
 	}
 }
 
+func TestUploadAcceptsZipKind(t *testing.T) {
+	mux := newTestMux(t, 64, 1<<20, 20)
+	body := bytes.Repeat([]byte{0x42}, 28)
+	created := request(mux, http.MethodPost, "/a", body, map[string]string{
+		"X-Artifact-Title": "Bundle",
+		"X-Artifact-Kind":  "zip",
+	}, "application/octet-stream")
+	if created.Code != http.StatusCreated {
+		t.Fatalf("zip upload status = %d; body=%q", created.Code, created.Body.String())
+	}
+	receipt := decode[uploadReceipt](t, created)
+	meta, status := get(mux, "/a/"+receipt.ID+"/meta")
+	if status != http.StatusOK {
+		t.Fatalf("zip metadata status = %d; body=%q", status, meta)
+	}
+	manifest := decode[struct {
+		Kind string `json:"kind"`
+	}](t, meta)
+	if manifest.Kind != "zip" {
+		t.Fatalf("zip artifact kind = %q, want zip", manifest.Kind)
+	}
+}
+
 func TestQuotaExceededReturnsInsufficientStorage(t *testing.T) {
 	mux := newTestMux(t, 64, 30, 20)
 	created := request(mux, http.MethodPost, "/a", bytes.Repeat([]byte{1}, 28), map[string]string{
